@@ -130,17 +130,26 @@ does not name. Float and fullscreen windows keep their place. See
 
 ## `dome query workspaces`
 
-Returns the list of workspaces that are visible or contain at least one window.
+Lists workspaces that contain windows or are currently shown on a monitor,
+including empty ones.
 
-- `--monitor <unique_name|gdi_device>`: returns only the attached workspaces on that monitor.
+Each workspace has one of two states:
+
+- `attached` belongs to a connected monitor.
+- `parked` waits for its disconnected monitor to return. It keeps the origin
+  `monitor` name, with both native display IDs set to `null`.
+
+`--monitor <unique_name|cg_display_id|gdi_device>` filters by monitor name or
+native display ID. Parked workspaces match their origin monitor name, not a
+native display ID.
 
 ```jsonc
 [
   {
     "name": "0",
-    // owning monitor, matches unique_name in query monitors
     "monitor": "DELL P2419H",
-    // or "parked" when the origin monitor is gone
+    "cg_display_id": 42,
+    "gdi_device": null,
     "state": "attached",
     // the focused monitor's workspace
     "is_focused": true,
@@ -150,6 +159,8 @@ Returns the list of workspaces that are visible or contain at least one window.
   {
     "name": "web",
     "monitor": "DELL P2419H",
+    "cg_display_id": 42,
+    "gdi_device": null,
     "state": "attached",
     "is_focused": false,
     "is_visible": false
@@ -159,7 +170,7 @@ Returns the list of workspaces that are visible or contain at least one window.
 
 ## `dome query minimized`
 
-Returns the list of minimized windows, in the order they were minimized.
+Returns the list of minimized windows. The order is unspecified.
 
 ```jsonc
 [
@@ -214,8 +225,3 @@ Returns the list of connected monitors, ordered left to right.
 ## `dome unminimize-window <id>`
 
 Restore a minimized window by id.
-
-## `dome generate sketchybar`
-
-Generate the SketchyBar status-bar integration. macOS. See
-[integration.md](integration.md).
