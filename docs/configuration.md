@@ -1,4 +1,4 @@
-mi# Configuration
+# Configuration
 
 On first launch, Dome writes its own configuration file to these locations:
 
@@ -89,11 +89,11 @@ The platform Dome runs on, `"macos"` or `"windows"`.
 
 The environment variables that Dome started with.
 
-### `dome.defaults()`
+### `dome.defaults(): Config`
 
 Build the default config table. See [`resources/default.lua`](../resources/default.lua).
 
-### `dome.with_default_modifier(m)`
+### `dome.with_default_modifier(m: Modifier): dome.Builder`
 
 Change the modifier in the default keymap that `defaults()` returns to `m`.
 `m` must be `Meta` or `Alt`.
@@ -102,10 +102,6 @@ Example:
 ```lua
 local config = dome.with_default_modifier(Meta).defaults()
 ```
-
-### `dome.executable(name)`
-
-Returns `true` when `name` resolves on `PATH`.
 
 ### `dome.log_debug(...: any)`, `log_info(...: any)`, `log_warn(...: any)`, `log_error(...: any)`
 
@@ -150,7 +146,7 @@ Focus the neighboring window in that direction.
 
 Focus the parent container.
 
-### `actions.focus_workspace(name)`
+### `actions.focus_workspace(name: string)`
 
 Switch to the workspace named `name`. Any string is valid.
 
@@ -158,7 +154,7 @@ Switch to the workspace named `name`. Any string is valid.
 
 Focus the nearest monitor in that direction.
 
-### `actions.focus_monitor(name)`
+### `actions.focus_monitor(name: string)`
 
 Focus the monitor named `name`. `dome query monitors` lists the monitor names.
 
@@ -170,7 +166,7 @@ Focus the next or previous tab in a tabbed container.
 
 Move the focused window one step in that direction.
 
-### `actions.move_to_workspace(name)`
+### `actions.move_to_workspace(name: string)`
 
 Move the focused window to the workspace named `name`.
 
@@ -178,7 +174,7 @@ Move the focused window to the workspace named `name`.
 
 Move the focused window to the nearest monitor in that direction.
 
-### `actions.move_to_monitor(name)`
+### `actions.move_to_monitor(name: string)`
 
 Move the focused window to the monitor named `name`.
 
@@ -211,12 +207,32 @@ Widen or narrow the column of the focused window by 5% of the work area width.
 
 Add or remove one window slot in the master area, with a minimum of 1.
 
-### `actions.execute(command)`
+### `actions.execute(command: string): Task<CommandOutput>`
 
-Run `command` as a shell command line. macOS runs it through `/bin/sh -c` and
-Windows through `cmd.exe /C`, so pipes, `&&`, and redirects work. On Windows
-there is no "open" verb, so open a URL, document, or folder with `start`, for
-example `start https://example.com`.
+Await the task to read its output:
+
+- `stdout` contains standard output.
+- `stderr` contains standard error.
+- `status` contains the exit code in `code`, or the terminating signal in `signal`.
+
+Helpers can declare the task's result type without awaiting it:
+
+```lua
+---@param actions Actions
+---@return Task<CommandOutput>
+local function echo_ready(actions)
+  return actions.execute("echo ready")
+end
+
+config.keymaps.main[Meta + "o"] = function(actions)
+  local output = echo_ready(actions):await()
+  if output.status.code == 0 then
+    dome.log_info(output.stdout)
+  else
+    dome.log_warn(output.stderr, output.status.code, output.status.signal)
+  end
+end
+```
 
 ### `actions.close()`
 
@@ -226,7 +242,7 @@ Close the focused window.
 
 Stop Dome and restore all windows.
 
-### `actions.mode(name)`
+### `actions.mode(name: string)`
 
 Switch to the keymap named `name`. `actions.mode("main")` returns to the `main`
 keymap.
