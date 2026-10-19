@@ -1,0 +1,272 @@
+use egui::Color32;
+use egui::epaint::Shadow;
+use egui::style::{Selection, WidgetVisuals, Widgets};
+use egui::{Stroke, Visuals};
+
+pub(crate) use dome_core::theme::Flavor;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Theme {
+    pub(crate) focused_border: Color32,
+    pub(crate) unfocused_border: Color32,
+    urgent_border: Color32,
+    pub(crate) tab_bar_bg: Color32,
+    pub(crate) active_tab_bg: Color32,
+    pub(crate) tab_text: Color32,
+}
+
+impl Theme {
+    pub(crate) fn from_flavor(flavor: Flavor) -> Self {
+        let p = palette(flavor);
+        Self {
+            focused_border: p.blue,
+            unfocused_border: p.surface1,
+            urgent_border: p.peach,
+            tab_bar_bg: p.mantle,
+            active_tab_bg: p.surface1,
+            tab_text: p.text,
+        }
+    }
+
+    pub(crate) fn border_color(&self, highlighted: bool, urgent: bool) -> Color32 {
+        if urgent {
+            self.urgent_border
+        } else if highlighted {
+            self.focused_border
+        } else {
+            self.unfocused_border
+        }
+    }
+}
+
+/// Sets egui's built-in widget chrome to the Catppuccin palette for `flavor`.
+/// Dome-specific painted colours (borders, tab bars) come from
+/// `Theme::from_flavor` instead.
+pub(crate) fn apply_catppuccin(ctx: &egui::Context, flavor: Flavor) {
+    let p = palette(flavor);
+    let old = ctx.global_style().visuals.clone();
+    ctx.set_visuals(visuals_from(&p, old));
+}
+
+/// Catppuccin palette, inlined from https://github.com/catppuccin/egui (MIT).
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+struct Palette {
+    rosewater: Color32,
+    flamingo: Color32,
+    pink: Color32,
+    mauve: Color32,
+    red: Color32,
+    maroon: Color32,
+    peach: Color32,
+    yellow: Color32,
+    green: Color32,
+    teal: Color32,
+    sky: Color32,
+    sapphire: Color32,
+    blue: Color32,
+    lavender: Color32,
+    text: Color32,
+    subtext1: Color32,
+    subtext0: Color32,
+    overlay2: Color32,
+    overlay1: Color32,
+    overlay0: Color32,
+    surface2: Color32,
+    surface1: Color32,
+    surface0: Color32,
+    base: Color32,
+    mantle: Color32,
+    crust: Color32,
+}
+
+const LATTE: Palette = Palette {
+    rosewater: Color32::from_rgb(220, 138, 120),
+    flamingo: Color32::from_rgb(221, 120, 120),
+    pink: Color32::from_rgb(234, 118, 203),
+    mauve: Color32::from_rgb(136, 57, 239),
+    red: Color32::from_rgb(210, 15, 57),
+    maroon: Color32::from_rgb(230, 69, 83),
+    peach: Color32::from_rgb(254, 100, 11),
+    yellow: Color32::from_rgb(223, 142, 29),
+    green: Color32::from_rgb(64, 160, 43),
+    teal: Color32::from_rgb(23, 146, 153),
+    sky: Color32::from_rgb(4, 165, 229),
+    sapphire: Color32::from_rgb(32, 159, 181),
+    blue: Color32::from_rgb(30, 102, 245),
+    lavender: Color32::from_rgb(114, 135, 253),
+    text: Color32::from_rgb(76, 79, 105),
+    subtext1: Color32::from_rgb(92, 95, 119),
+    subtext0: Color32::from_rgb(108, 111, 133),
+    overlay2: Color32::from_rgb(124, 127, 147),
+    overlay1: Color32::from_rgb(140, 143, 161),
+    overlay0: Color32::from_rgb(156, 160, 176),
+    surface2: Color32::from_rgb(172, 176, 190),
+    surface1: Color32::from_rgb(188, 192, 204),
+    surface0: Color32::from_rgb(204, 208, 218),
+    base: Color32::from_rgb(239, 241, 245),
+    mantle: Color32::from_rgb(230, 233, 239),
+    crust: Color32::from_rgb(220, 224, 232),
+};
+
+const FRAPPE: Palette = Palette {
+    rosewater: Color32::from_rgb(242, 213, 207),
+    flamingo: Color32::from_rgb(238, 190, 190),
+    pink: Color32::from_rgb(244, 184, 228),
+    mauve: Color32::from_rgb(202, 158, 230),
+    red: Color32::from_rgb(231, 130, 132),
+    maroon: Color32::from_rgb(234, 153, 156),
+    peach: Color32::from_rgb(239, 159, 118),
+    yellow: Color32::from_rgb(229, 200, 144),
+    green: Color32::from_rgb(166, 209, 137),
+    teal: Color32::from_rgb(129, 200, 190),
+    sky: Color32::from_rgb(153, 209, 219),
+    sapphire: Color32::from_rgb(133, 193, 220),
+    blue: Color32::from_rgb(140, 170, 238),
+    lavender: Color32::from_rgb(186, 187, 241),
+    text: Color32::from_rgb(198, 208, 245),
+    subtext1: Color32::from_rgb(181, 191, 226),
+    subtext0: Color32::from_rgb(165, 173, 206),
+    overlay2: Color32::from_rgb(148, 156, 187),
+    overlay1: Color32::from_rgb(131, 139, 167),
+    overlay0: Color32::from_rgb(115, 121, 148),
+    surface2: Color32::from_rgb(98, 104, 128),
+    surface1: Color32::from_rgb(81, 87, 109),
+    surface0: Color32::from_rgb(65, 69, 89),
+    base: Color32::from_rgb(48, 52, 70),
+    mantle: Color32::from_rgb(41, 44, 60),
+    crust: Color32::from_rgb(35, 38, 52),
+};
+
+const MACCHIATO: Palette = Palette {
+    rosewater: Color32::from_rgb(244, 219, 214),
+    flamingo: Color32::from_rgb(240, 198, 198),
+    pink: Color32::from_rgb(245, 189, 230),
+    mauve: Color32::from_rgb(198, 160, 246),
+    red: Color32::from_rgb(237, 135, 150),
+    maroon: Color32::from_rgb(238, 153, 160),
+    peach: Color32::from_rgb(245, 169, 127),
+    yellow: Color32::from_rgb(238, 212, 159),
+    green: Color32::from_rgb(166, 218, 149),
+    teal: Color32::from_rgb(139, 213, 202),
+    sky: Color32::from_rgb(145, 215, 227),
+    sapphire: Color32::from_rgb(125, 196, 228),
+    blue: Color32::from_rgb(138, 173, 244),
+    lavender: Color32::from_rgb(183, 189, 248),
+    text: Color32::from_rgb(202, 211, 245),
+    subtext1: Color32::from_rgb(184, 192, 224),
+    subtext0: Color32::from_rgb(165, 173, 203),
+    overlay2: Color32::from_rgb(147, 154, 183),
+    overlay1: Color32::from_rgb(128, 135, 162),
+    overlay0: Color32::from_rgb(110, 115, 141),
+    surface2: Color32::from_rgb(91, 96, 120),
+    surface1: Color32::from_rgb(73, 77, 100),
+    surface0: Color32::from_rgb(54, 58, 79),
+    base: Color32::from_rgb(36, 39, 58),
+    mantle: Color32::from_rgb(30, 32, 48),
+    crust: Color32::from_rgb(24, 25, 38),
+};
+
+const MOCHA: Palette = Palette {
+    rosewater: Color32::from_rgb(245, 224, 220),
+    flamingo: Color32::from_rgb(242, 205, 205),
+    pink: Color32::from_rgb(245, 194, 231),
+    mauve: Color32::from_rgb(203, 166, 247),
+    red: Color32::from_rgb(243, 139, 168),
+    maroon: Color32::from_rgb(235, 160, 172),
+    peach: Color32::from_rgb(250, 179, 135),
+    yellow: Color32::from_rgb(249, 226, 175),
+    green: Color32::from_rgb(166, 227, 161),
+    teal: Color32::from_rgb(148, 226, 213),
+    sky: Color32::from_rgb(137, 220, 235),
+    sapphire: Color32::from_rgb(116, 199, 236),
+    blue: Color32::from_rgb(137, 180, 250),
+    lavender: Color32::from_rgb(180, 190, 254),
+    text: Color32::from_rgb(205, 214, 244),
+    subtext1: Color32::from_rgb(186, 194, 222),
+    subtext0: Color32::from_rgb(166, 173, 200),
+    overlay2: Color32::from_rgb(147, 153, 178),
+    overlay1: Color32::from_rgb(127, 132, 156),
+    overlay0: Color32::from_rgb(108, 112, 134),
+    surface2: Color32::from_rgb(88, 91, 112),
+    surface1: Color32::from_rgb(69, 71, 90),
+    surface0: Color32::from_rgb(49, 50, 68),
+    base: Color32::from_rgb(30, 30, 46),
+    mantle: Color32::from_rgb(24, 24, 37),
+    crust: Color32::from_rgb(17, 17, 27),
+};
+
+fn palette(flavor: Flavor) -> Palette {
+    match flavor {
+        Flavor::Latte => LATTE,
+        Flavor::Frappe => FRAPPE,
+        Flavor::Macchiato => MACCHIATO,
+        Flavor::Mocha => MOCHA,
+    }
+}
+
+fn visuals_from(p: &Palette, old: Visuals) -> Visuals {
+    let is_latte = *p == LATTE;
+    // Latte is light, so its drop shadow needs less alpha to read against a
+    // pale base. Darker flavours use the original 96-alpha value.
+    let shadow_color = if is_latte {
+        Color32::from_black_alpha(25)
+    } else {
+        Color32::from_black_alpha(96)
+    };
+    Visuals {
+        hyperlink_color: p.rosewater,
+        faint_bg_color: p.surface0,
+        extreme_bg_color: p.crust,
+        code_bg_color: p.mantle,
+        warn_fg_color: p.peach,
+        error_fg_color: p.maroon,
+        window_fill: p.base,
+        panel_fill: p.base,
+        window_stroke: Stroke {
+            color: p.overlay1,
+            ..old.window_stroke
+        },
+        widgets: Widgets {
+            noninteractive: make_widget_visual(old.widgets.noninteractive, p, p.base),
+            inactive: make_widget_visual(old.widgets.inactive, p, p.surface0),
+            hovered: make_widget_visual(old.widgets.hovered, p, p.surface2),
+            active: make_widget_visual(old.widgets.active, p, p.surface1),
+            open: make_widget_visual(old.widgets.open, p, p.surface0),
+        },
+        selection: Selection {
+            // Latte's blue is more saturated at the same alpha, so its
+            // selection fill is scaled harder to stay readable.
+            bg_fill: p.blue.linear_multiply(if is_latte { 0.4 } else { 0.2 }),
+            stroke: Stroke {
+                color: p.text,
+                ..old.selection.stroke
+            },
+        },
+        window_shadow: Shadow {
+            color: shadow_color,
+            ..old.window_shadow
+        },
+        popup_shadow: Shadow {
+            color: shadow_color,
+            ..old.popup_shadow
+        },
+        dark_mode: !is_latte,
+        ..old
+    }
+}
+
+fn make_widget_visual(old: WidgetVisuals, p: &Palette, bg_fill: Color32) -> WidgetVisuals {
+    WidgetVisuals {
+        bg_fill,
+        weak_bg_fill: bg_fill,
+        bg_stroke: Stroke {
+            color: p.overlay1,
+            ..old.bg_stroke
+        },
+        fg_stroke: Stroke {
+            color: p.text,
+            ..old.fg_stroke
+        },
+        ..old
+    }
+}

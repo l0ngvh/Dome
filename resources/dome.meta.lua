@@ -36,10 +36,22 @@
 ---@field shrink fun() Narrow the column of the focused window by 5% of the work area width.
 ---@field increase_master_count fun()
 ---@field decrease_master_count fun() Clamped to a minimum of 1.
----@field execute fun(command: string) Through /bin/sh -c on macOS and cmd.exe /C on Windows.
+---@field execute fun(command: string): Task<CommandOutput> Run through /bin/sh -c on macOS and cmd.exe /C on Windows.
 ---@field close fun()
 ---@field exit fun() Stop Dome and restore all windows.
 ---@field mode fun(name: string) Switch to the keymap named name.
+
+---@class CommandStatus
+---@field code number? Exit code, absent after signal termination.
+---@field signal number? Terminating signal on macOS, absent on Windows.
+
+---@class CommandOutput
+---@field stdout string Standard output as raw bytes.
+---@field stderr string Standard error as raw bytes.
+---@field status CommandStatus Exit code or terminating signal.
+
+---@class Task<Result>
+---@field await fun(self: Task<Result>): Result Await once. Operational failures raise catchable errors.
 
 ---@alias Binding fun(actions: Actions)
 
@@ -190,7 +202,6 @@ Right = nil
 ---@class Dome
 ---@field os "macos" | "windows"
 ---@field env table<string, string> The environment that started Dome.
----@field executable fun(name: string): boolean True when name resolves on PATH.
 ---@field log_info fun(...: any) Log a message at the info level.
 ---@field log_debug fun(...: any) Same as log_info, at the debug level.
 ---@field log_warn fun(...: any) Same as log_info, at the warn level.
