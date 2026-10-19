@@ -56,6 +56,35 @@ keymaps.main[Meta + Shift + Enter] = function(actions)
   actions.move_to_workspace("2")
   actions.mode("resize")
 end
+---@param actions Actions
+---@return Task<CommandOutput>
+local function echo_ready(actions)
+  return actions.execute("echo ready")
+end
+
+---@param task Task<CommandOutput>
+local function await_output(task)
+  return task:await()
+end
+
+---@param task Task<string>
+local function await_text(task)
+  return task:await()
+end
+
+---@type fun(task: Task<CommandOutput>): CommandOutput
+local checked_await_output = await_output
+---@type fun(task: Task<string>): string
+local checked_await_text = await_text
+
+keymaps.main[Meta + "o"] = function(actions)
+  local output = checked_await_output(echo_ready(actions))
+  dome.log_info(output.stdout, output.stderr)
+  dome.log_info(checked_await_text({ await = function() return "ready" end }))
+  if output.status.code == 0 and output.status.signal == nil then
+    actions.focus_left()
+  end
+end
 keymaps.resize = {
   ["h"] = function(actions) actions.shrink() end,
   ["l"] = function(actions) actions.grow() end,
