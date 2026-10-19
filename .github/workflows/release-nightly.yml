@@ -123,7 +123,7 @@ jobs:
           set -euo pipefail
           cargo build --release --target ${{matrix.target}}
           cargo make bundle
-          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          CARGO_VERSION=$(grep -m1 '^version' crates/dome/Cargo.toml | sed 's/.*"\(.*\)"/\1/')
           mv "target/Dome-${CARGO_VERSION}.dmg" "${{matrix.artifact}}"
 
       - name: verify-codesign
@@ -170,39 +170,10 @@ jobs:
       - name: build
         working-directory: integrations/raycast
         run: npm run build
-      - name: package
-        run: |
-          cd integrations/raycast
-          zip -r ../../dome-nightly-raycast-extension.zip dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dome-nightly-raycast-extension
-          path: dome-nightly-raycast-extension.zip
-
-  build-flow-launcher-plugin:
-    needs: gate
-    if: needs.gate.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: install-deps
-        run: pip install -r integrations/flow-launcher/requirements.txt -t integrations/flow-launcher/lib
-      - name: package
-        run: |
-          cd integrations
-          zip -r ../dome-nightly-flow-launcher-plugin.zip flow-launcher \
-            -x '*/__pycache__/*' -x '*.pyc'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dome-nightly-flow-launcher-plugin
-          path: dome-nightly-flow-launcher-plugin.zip
 
   publish:
     name: publish-nightly
-    needs: [gate, build, build-raycast-extension, build-flow-launcher-plugin]
+    needs: [gate, build, build-raycast-extension]
     if: needs.gate.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     env:
@@ -221,9 +192,6 @@ jobs:
           path: dist
 
       # Package managers pin a sha256, so the URL they fetch has to be immutable.
-      # One copy carries the version in its name for the versioned release, the
-      # other keeps the stable name on the rolling release for manual downloads
-      # and the integration READMEs.
       - name: stage-artifacts
         run: |
           set -euo pipefail
@@ -234,8 +202,6 @@ jobs:
           }
           stage dome-nightly-aarch64-apple-darwin   dome-nightly-aarch64-apple-darwin.dmg
           stage dome-nightly-x86_64-pc-windows-msvc dome-nightly-x86_64-pc-windows-msvc.zip
-          stage dome-nightly-raycast-extension      dome-nightly-raycast-extension.zip
-          stage dome-nightly-flow-launcher-plugin   dome-nightly-flow-launcher-plugin.zip
 
       - name: compute-sha
         id: sha

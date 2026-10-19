@@ -1,0 +1,16 @@
+use super::native::{kAXFrontmostAttribute, set_attribute_value};
+use objc2_application_services::AXUIElement;
+use objc2_core_foundation::kCFBooleanTrue;
+
+/// `NSApplication::activate()` cannot replace this function, because from macOS 14 cooperative
+/// activation silently ignores that call when an app activates itself.
+pub(in crate::platform::macos) fn activate_self() {
+    let pid = std::process::id() as i32;
+    let ax_app = unsafe { AXUIElement::new_application(pid) };
+    tracing::debug!(process_id = pid, "Requesting Dome foreground activation");
+    if let Err(error) = set_attribute_value(&ax_app, &kAXFrontmostAttribute(), unsafe {
+        kCFBooleanTrue.unwrap()
+    }) {
+        tracing::warn!(process_id = pid, %error, "Dome foreground activation failed");
+    }
+}

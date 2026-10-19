@@ -11,6 +11,8 @@ return function(mod1)
 		-- Catppuccin flavor.
 		---@type "latte" | "frappe" | "macchiato" | "mocha"
 		theme = "mocha",
+		---@type boolean
+		animation_enabled = true,
 		---@type "trace" | "debug" | "info" | "warn" | "error"
 		log_level = "info",
 		---@type boolean

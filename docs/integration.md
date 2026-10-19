@@ -1,8 +1,8 @@
-# Status bar integrations
+# Integrations
 
 ## YASB
 
-1. Copy `dome_workspaces.ps1` (<https://github.com/l0ngvh/Dome/blob/main/integrations/yasb/dome_workspaces.ps1>) to `%USERPROFILE%\.config\yasb\dome_workspaces.ps1`, beside the YASB config (assuming the config file is at `%USERPROFILE%\.config\yasb\config.yaml`).
+1. Copy [`dome_workspaces.ps1`](../integrations/yasb/dome_workspaces.ps1) to `C:\yasb\dome_workspaces.ps1`.
 2. Query the available monitors. Note each monitor's `device_name` and `gdi_device`.
 
    ```powershell
@@ -41,54 +41,70 @@ Repeat for each additional monitor, for example:
 ```yaml
 bars:
   dome-bar-1:
-    enabled: true
-    window_flags:
-      windows_app_bar: true
     screens: ['DELL P2419H']
     widgets:
       left: ['dome_workspaces_1']
+    # ... the rest of the bar config
   dome-bar-2:
-    enabled: true
-    window_flags:
-      windows_app_bar: true
     screens: ['LG HDR 4K']
     widgets:
       left: ['dome_workspaces_2']
+    # ...
 
 widgets:
   dome_workspaces_1:
-    type: 'yasb.custom.CustomWidget'
     options:
-      label: '{data}'
-      label_alt: '{data}'
-      class_name: 'dome-workspaces-widget'
       exec_options:
         run_cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\yasb\dome_workspaces.ps1 \\.\DISPLAY1'
-        run_interval: 1000
-        return_format: 'string'
+    # ... the rest of the widget config
   dome_workspaces_2:
-    type: 'yasb.custom.CustomWidget'
     options:
-      label: '{data}'
-      label_alt: '{data}'
-      class_name: 'dome-workspaces-widget'
       exec_options:
         run_cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\yasb\dome_workspaces.ps1 \\.\DISPLAY2'
-        run_interval: 1000
-        return_format: 'string'
+    # ...
 ```
-
-Note that the above examples does not work when the user profile path contains a space. In that case, keep the workspace script at a path with no space, for example `C:\yasb\dome_workspaces.ps1`. Then update each widget's `run_cmd` to reference that path.
 
 ## SketchyBar
 
-Requires `jq`:
+1. Install Lua and [SbarLua](https://github.com/FelixKratz/SbarLua).
+2. Copy [`dome.lua`](../integrations/sketchybar/dome.lua) to `~/.config/sketchybar/dome/dome.lua`.
+3. End `sketchybarrc` with this, adjusting the module path to your SbarLua installation:
 
-```bash
-dome generate sketchybar
-```
+   ```sh
+   export LUA_CPATH="$HOME/.local/share/sketchybar_lua/?.so;;"
+   exec lua "$CONFIG_DIR/dome/dome.lua"
+   ```
+
+4. Run `sketchybar --reload`.
+
+If you use a custom SketchyBar config directory, copy the `dome` folder there instead.
 
 ## Zebar
 
 1. Copy the `integrations/zebar` folder (<https://github.com/l0ngvh/Dome/tree/main/integrations/zebar>) to `%USERPROFILE%\.glzr\zebar\`.
 2. Enable the widget pack from the Zebar tray menu.
+
+## Raycast
+
+1. Build the extension from [`integrations/raycast`](../integrations/raycast):
+
+   ```sh
+   cd integrations/raycast
+   npm ci
+   npm run build
+   ```
+
+2. Copy the contents of `dist/` to `~/.config/raycast/extensions/dome/`.
+3. Restart Raycast.
+
+## Flow Launcher
+
+1. Copy the [`integrations/flow-launcher`](../integrations/flow-launcher) folder to `%APPDATA%\FlowLauncher\Plugins\flow-launcher\`.
+2. Install its dependencies:
+
+   ```powershell
+   cd "$env:APPDATA\FlowLauncher\Plugins\flow-launcher"
+   python -m pip install -r requirements.txt -t lib
+   ```
+
+3. Restart Flow Launcher.

@@ -90,15 +90,12 @@ async function restoreWindow(entry: MinimizedWindow) {
 }
 
 export default function Command() {
-  // Raycast may preserve the React tree on close, so rely on SWR plus a
-  // manual Cmd-R revalidate rather than mount-only refetch.
   const abortable = useRef<AbortController | null>(null);
   const { isLoading, data, error, revalidate } = useCachedPromise(
     async () => fetchMinimizedWindows(abortable.current?.signal),
     [],
     {
       abortable,
-      // ENOENT is handled by MissingBinaryView. Skip the toast.
       onError: async (err) => {
         if (isEnoent(err)) {
           return;
