@@ -4,8 +4,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEACTIVATE,
 };
 
-/// Universal messages handled before the per-window state lookup, because they can arrive
-/// during creation while `GWLP_USERDATA` is still null.
+/// The replies need no window state, because the messages they answer can arrive during
+/// window creation while `GWLP_USERDATA` is still null.
 pub(in crate::platform::windows) fn wnd_proc_prologue(
     hwnd: HWND,
     msg: u32,
@@ -14,8 +14,9 @@ pub(in crate::platform::windows) fn wnd_proc_prologue(
     match msg {
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_GETDPISCALEDSIZE => {
-            // The window must have no non-client area. Retaining its current size
-            // prevents automatic DPI resizing on Windows 11.
+            // The reply assumes the window has no non-client area, so the client size is
+            // the whole window size. Keeping the current size stops Windows 11 from
+            // resizing the window automatically when its DPI changes.
             let mut rect = RECT::default();
             unsafe { GetClientRect(hwnd, &mut rect).ok() };
             let size = windows::Win32::Foundation::SIZE {
@@ -30,15 +31,14 @@ pub(in crate::platform::windows) fn wnd_proc_prologue(
     }
 }
 
-/// The reply for a message that arrives before the window's state is stored.
-/// `WM_MOUSEACTIVATE` can arrive during creation, and the crate never raises a window on
-/// click, so decline activation.
+/// Use only for messages that arrive before the window's state is stored.
 pub(in crate::platform::windows) fn wnd_proc_no_state(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Dome windows never activate on click, including a click during window creation.
     if msg == WM_MOUSEACTIVATE {
         LRESULT(MA_NOACTIVATE as isize)
     } else {

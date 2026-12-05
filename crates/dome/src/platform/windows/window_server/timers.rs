@@ -42,6 +42,11 @@ impl NativeEventState {
         events
     }
 
+    pub(super) fn retire(&mut self, window: WindowHandle) {
+        self.dragging.remove(&window);
+        self.movement.remove(&window);
+    }
+
     pub(super) fn process_event(
         &mut self,
         event: NativeEvent,

@@ -5,7 +5,6 @@ use crate::core::node::pixels_from_lua_number;
 use crate::core::{FractionalLength, Length, Logical};
 
 use super::master::MasterConfig;
-use super::matcher::WindowMatcher;
 use super::partition_tree::PartitionTreeConfig;
 use super::scrolling::ScrollingConfig;
 
@@ -17,7 +16,6 @@ pub(crate) struct TilingConfig {
     pub(crate) master: MasterConfig,
     pub(crate) scrolling: ScrollingConfig,
     pub(crate) size_constraints: SizeConstraints,
-    pub(crate) ignore: Vec<WindowMatcher>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

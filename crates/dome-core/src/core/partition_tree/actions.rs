@@ -273,10 +273,10 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
             .unwrap()
             .is_tabbed()
         {
-            // Resolved through focus_target_in because highlight mode on this very
-            // container is not on its own ancestor path. None leaves the tab alone.
             let focused = self.focused_child_in(hub, ws);
             let active_tab = focused.and_then(|f| {
+                // In highlight mode, a selected container is not on its own ancestor path,
+                // so the ancestor search starts from the focus target instead.
                 let target = self.focus_target_in(hub, f);
                 self.ancestors_of(target)
                     .find(|(_, pid)| *pid == container_id)
@@ -286,7 +286,8 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
                 self.set_active_tab_to_child(hub, container_id, active_tab);
             }
         } else {
-            // Toggled from tabbed to split
+            // A container that just left tabbed mode may share its direction with a nested
+            // child container.
             self.maintain_direction_invariance(hub, Parent::Container(container_id));
         }
         self.maintain_direction_invariance(hub, parent);

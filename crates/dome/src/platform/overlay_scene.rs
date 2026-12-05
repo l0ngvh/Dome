@@ -296,6 +296,13 @@ pub(in crate::platform) mod tests {
             fn to_window_matcher(&self) -> dome_core::WindowMatcher {
                 dome_core::WindowMatcher::default()
             }
+            fn hook_fields(&self) -> dome_core::WindowHookFields {
+                dome_core::WindowHookFields {
+                    title: Some(self.0.clone()),
+                    application: None,
+                    platform: None,
+                }
+            }
         }
         let effects = Rc::new(RefCell::new(TestEffects::default()));
         effects
@@ -324,9 +331,12 @@ pub(in crate::platform) mod tests {
         for id in 1..=3 {
             handle.insert_window(
                 WindowHandle::new(id),
-                Box::new(TestMetadata(format!("window-{id}"))),
+                dome_core::WindowSnapshot {
+                    metadata: Box::new(TestMetadata(format!("window-{id}"))),
+                    is_fullscreen: false,
+                    limits: dome_core::SnapshotSizeLimits::default(),
+                },
                 PixelRect::new(0, 0, 300, 200),
-                false,
             );
         }
         handle.window_focused_with_trace(

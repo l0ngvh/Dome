@@ -60,7 +60,8 @@ pub struct PublishedMonitor<U> {
     pub scale: Option<f64>,
     pub active_workspace: WorkspaceId,
     pub border_thickness: Length<U>,
-    /// What `active_workspace` shows on this monitor.
+    /// The windows this monitor displays for its active workspace: either the
+    /// tiled and floating windows or one fullscreen window.
     pub layout: MonitorLayout<U>,
 }
 
@@ -89,7 +90,7 @@ pub struct PublishedWorkspace {
 pub struct ManagedWindow {
     pub metadata: Box<dyn WindowMetadata>,
     pub workspace: Option<WorkspaceId>,
-    pub display_mode: DisplayMode,
+    pub display_mode: Option<DisplayMode>,
     pub minimized: bool,
     pub urgent: bool,
 }
@@ -103,12 +104,9 @@ impl Clone for Box<dyn WindowMetadata> {
 /// Lifecycle state of a workspace relative to its origin monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attachment {
-    /// `monitor` is the workspace's origin and present. Normal state.
     Attached,
-    /// Origin monitor is gone. `monitor` is rented to the primary so it stays a
-    /// live present id; `origin` is the origin monitor's stored `unique_name`,
-    /// frozen at unplug for the replug match. Hidden unless it is its rental
-    /// host's active workspace, in which case it is temporarily shown (a visit).
+    /// The origin monitor is unplugged and the primary monitor hosts the workspace,
+    /// which stays hidden unless it is the active workspace of that host monitor.
     Parked { origin: String },
 }
 
@@ -127,10 +125,10 @@ pub enum WorkspaceEntry<U> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabbedContainer<U> {
     pub id: ContainerId,
-    /// The tab strip retains its configured height even when it exceeds the container.
+    /// The band keeps its configured height even when that height exceeds the
+    /// container.
     pub tab_bar_band: PixelRect<U>,
-    /// `tab_bar_band` cut to the visible part of the container, or `PixelRect::ZERO` when no
-    /// part of the band is visible.
+    /// This field is `PixelRect::ZERO` when no part of the tab bar band is visible.
     pub visible_tab_bar_band: PixelRect<U>,
     pub is_highlighted: bool,
     pub active_tab_index: usize,
@@ -145,12 +143,21 @@ pub struct TabEntry {
 
 /// OS-reported size limits, in content-box space, which is what an app's stated
 /// minimum or maximum describes.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct SizeLimits<U> {
     pub min_width: Option<FractionalLength<U>>,
     pub min_height: Option<FractionalLength<U>>,
     pub max_width: Option<FractionalLength<U>>,
     pub max_height: Option<FractionalLength<U>>,
+}
+
+impl<U> PartialEq for SizeLimits<U> {
+    fn eq(&self, other: &Self) -> bool {
+        self.min_width == other.min_width
+            && self.min_height == other.min_height
+            && self.max_width == other.max_width
+            && self.max_height == other.max_height
+    }
 }
 
 impl<U> Copy for SizeLimits<U> {}
@@ -172,8 +179,6 @@ impl<U> Default for SizeLimits<U> {
 }
 
 impl<U> SizeLimits<U> {
-    /// Applies each axis's minimum before its maximum. A new minimum above the stored maximum
-    /// raises the maximum, and a new maximum below the stored minimum lowers the minimum.
     pub(crate) fn apply_observation(&mut self, observed: LimitObservation<U>) {
         let update = |name: &str,
                       min: &mut Option<FractionalLength<U>>,

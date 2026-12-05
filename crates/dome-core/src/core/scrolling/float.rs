@@ -35,7 +35,8 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
     ) {
         match focused {
             FocusedChild::Tiling(Child::Window(id)) => {
-                // Read before the detach, whose layout pass can scroll the row and the column.
+                // The window starts floating at its tiled border box, taken before the detach
+                // can scroll the view.
                 let border_box = self.tile_border_box(hub, ws_id, id);
                 self.detach_tiling_window(hub, ws_id, id, now);
                 let floats = &mut self.workspaces.get_mut(&ws_id).unwrap().float_windows;

@@ -5095,7 +5095,7 @@ fn toggle_fullscreen_covers_monitor_and_toggling_back_tiles_by_spawn_rules() {
     assert_eq!(selected.state.selected_window, Some(f));
     assert_eq!(
         selected.state.windows[&f].display_mode,
-        crate::publication::DisplayMode::Float
+        Some(crate::publication::DisplayMode::Float)
     );
     assert!(matches!(
         &selected.state.monitors[0].layout,

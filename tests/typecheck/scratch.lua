@@ -10,7 +10,7 @@ dome.log_info("building config on", dome.os)
 dome.log_warn("no", 3, "values", true)
 dome.log_error()
 
----@type Config
+---@type dome.Config
 local config = {
   theme = "latte",
   border_size = 2,

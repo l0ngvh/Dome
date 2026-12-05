@@ -11,8 +11,7 @@ use crate::publication::{TabbedContainer, WorkspaceEntry};
 use super::PartitionTreeStrategy;
 
 impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
-    /// Divides the work area top-down. Window size limits play no part, so the tree always
-    /// fits the work area.
+    /// Window size limits play no part, so the tree always fits the work area.
     pub(super) fn compute_placement(&mut self, hub: &HubAccess<U>, ws_id: WorkspaceId) {
         let ws_state = self.workspaces.get(&ws_id).unwrap();
         let Some(root) = ws_state.root else { return };
@@ -45,8 +44,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         }
     }
 
-    /// When `highlighted` is true, the focused tiling child and its visible descendant
-    /// windows paint highlighted. Only tabbed containers are published.
     pub(super) fn collect_tiling_placements(
         &self,
         hub: &HubAccess<U>,
@@ -177,8 +174,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         }
     }
 
-    /// The part of a tabbed container under its tab bar, which every tab shares. A container
-    /// shorter than the bar leaves the content area zero height.
     fn tab_content(&self, dim: Dimension<U>, scale: f64) -> Dimension<U> {
         let tab_bar = self.tab_bar_length(scale).min(dim.height);
         Dimension::new(
@@ -225,8 +220,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
     }
 }
 
-/// Splits `dim` into `count` equal runs along `direction`. The last run takes the leftover, so
-/// the runs end exactly where `dim` does.
 fn layout_split_axis_children<U>(
     count: usize,
     dim: Dimension<U>,
@@ -242,6 +235,8 @@ fn layout_split_axis_children<U>(
     let mut cursor = origin;
     let mut result = Vec::with_capacity(count);
     for i in 0..count {
+        // Floating-point division can leave a remainder, so the last run ends exactly where `dim`
+        // does instead of adding up `even` runs.
         let along = if i == count - 1 {
             (origin + extent - cursor).to_length()
         } else {

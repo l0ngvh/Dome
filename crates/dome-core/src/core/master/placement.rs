@@ -284,9 +284,6 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
     ) {
         let band = self.tab_bar_length(scale);
         let content_h = screen_height.shrink(band);
-        // Every tab shares the content box, so all windows get a dimension even
-        // though only the active one renders. The content box has zero height when
-        // the tab bar is taller than the screen, so each window keeps its min height.
         for &wid in ids {
             let c = self.effective_constraints(hub, wid);
             let (w, x_off) = apply_max_constraint(c.max_width, pane_width);

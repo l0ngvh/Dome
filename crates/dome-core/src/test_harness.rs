@@ -1,11 +1,7 @@
-//! Shared test harness for running real Dome with controlled inputs.
+//! Compiled only for tests and for the `test-harness` feature.
 //!
-//! Gated behind `#[cfg(any(test, feature = "test-harness"))]`. [`TestOwner`]
-//! steps real [`Dome`] directly with a time the test supplies, so no runtime
-//! or clock is involved. [`TestEffects`] provides in-memory sources and
-//! controlled completions without process access. Saved layouts pass through
-//! a scratch file only so the production [`crate::PreferredLayouts::save`]
-//! renders them.
+//! Code that uses this harness never reaches Hub, the real clock, the real
+//! runtime, or real processes.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,8 +18,6 @@ use crate::{
     CoreHandle, Dome, DomeUpdate, KeymapEffects, MonitorHandle, ReportedMonitor, UnitKind,
 };
 
-/// Owns real [`Dome`] and steps it the way [`Dome::run`] does on each tick.
-/// Neither this type nor [`TestEffects`] exposes Hub.
 pub struct TestOwner<U: UnitKind> {
     dome: Dome<U>,
     handle: CoreHandle<U>,
@@ -32,11 +26,7 @@ pub struct TestOwner<U: UnitKind> {
 }
 
 impl<U: UnitKind> TestOwner<U> {
-    /// Construct a real Dome with in-memory effects and a recording keymap.
-    ///
-    /// The caller supplies file content through [`TestEffects::files`] before
-    /// construction. Missing config or layout files trigger the production
-    /// fallback to defaults.
+    /// File content must be in [`TestEffects::files`] before construction.
     pub async fn new(
         config_path: String,
         layout_path: String,
@@ -68,7 +58,7 @@ impl<U: UnitKind> TestOwner<U> {
         Box::pin(self.dome.subscribe())
     }
 
-    /// Clone the [`CoreHandle`] for submitting input.
+    /// Input sent through the returned handle takes effect on the next call to `step`.
     pub fn handle(&self) -> CoreHandle<U> {
         self.handle.clone()
     }
@@ -85,14 +75,14 @@ impl<U: UnitKind> TestOwner<U> {
             .expect("Core stopped unexpectedly during step")
     }
 
-    /// [`step`](Self::step) that returns `None` once Core has stopped, through
-    /// a queued stop or because a subscription closed.
+    /// Returns `None` once Core has stopped, which happens after a queued stop
+    /// or when a subscription closes.
     pub fn try_step(&mut self, now: Instant) -> Option<DomeUpdate<U>> {
         self.dome.step(now)
     }
 
-    /// Queue a stop and handle it at `now`. Later operations are dropped and
-    /// their completions report that the application stopped.
+    /// Operations requested after the stop are dropped, and their completions
+    /// report that the application stopped.
     pub fn stop(&mut self, now: Instant) {
         self.handle.request_stop();
         assert!(
@@ -110,52 +100,49 @@ impl<U: UnitKind> TestOwner<U> {
     }
 }
 
-/// Ordered record of a configuration callback during reload.
 #[derive(Debug)]
 pub enum ConfigurationEffect {
     SetLogLevel(LogLevel),
     SyncLoginItem(bool),
 }
 
-/// In-memory sources, controlled completions and observable submissions for
-/// [`PlatformOperations`]. Save uses production
-/// [`crate::PreferredLayouts::save`] and retains the rendered text.
 #[derive(Default)]
 pub struct TestEffects {
-    /// In-memory file content keyed by path. [`PlatformOperations::read_file`]
-    /// returns a clone; a missing key produces [`std::io::ErrorKind::NotFound`].
+    /// In-memory file content keyed by path. Reading a path missing from this
+    /// map fails with [`std::io::ErrorKind::NotFound`].
     pub files: HashMap<String, String>,
-    /// Paths submitted to `read_file`, in call order.
+    /// Every path read through the file operation, oldest first, including
+    /// paths missing from `files`.
     pub file_reads: Vec<String>,
     /// Commands submitted to `execute`, in call order.
     pub executed: Vec<String>,
     /// Environments submitted to `execute`, in call order.
     pub execute_environments: Vec<HashMap<String, String>>,
-    /// Pre-loaded execute results. When empty, a ready default success is used.
     pub execute_results:
         VecDeque<futures::channel::oneshot::Receiver<anyhow::Result<std::process::Output>>>,
-    /// Called synchronously when `execute` fires, before the result future.
-    /// Useful for injecting CoreHandle input from within a Lua binding.
+    /// Optional hook that runs synchronously inside each `execute` call,
+    /// before the result is returned. The hook runs while the effects are
+    /// mutably borrowed, so it must not borrow this `TestEffects`.
     pub on_execute: Option<Box<dyn FnMut()>>,
     /// Commands submitted to `launch_completion`, in call order.
     pub launched: Vec<String>,
     /// Environments submitted to `launch_completion`, in call order.
     pub launch_environments: Vec<HashMap<String, String>>,
-    /// Pre-loaded launch completions. When empty, a ready `Ok(())` is used.
+    /// Results for upcoming launches, consumed one per launch in order. A
+    /// launch with no queued result succeeds at once.
     pub launch_completions: VecDeque<LocalBoxFuture<'static, anyhow::Result<()>>>,
-    /// Rendered layout text from each `save_layout` call, produced by
-    /// [`crate::PreferredLayouts::save`].
+    /// Rendered layout text, oldest first. Saving a layout writes no file.
     pub saved_layouts: Vec<String>,
-    /// Pre-loaded save completions. When empty, a ready `Ok(())` is used.
+    /// A save with no queued completion succeeds at once.
     pub save_completions: VecDeque<LocalBoxFuture<'static, anyhow::Result<()>>>,
-    /// Ordered configuration effects from reload.
+    /// Log-level and login-item changes that the config applied, oldest first,
+    /// from both the initial load and each reload.
     pub configuration_effects: Vec<ConfigurationEffect>,
     /// Whether `exit` was called.
     pub exited: bool,
 }
 
 impl TestEffects {
-    /// Build [`PlatformOperations`] backed by shared in-memory state.
     pub fn platform_operations(effects: Rc<RefCell<Self>>) -> PlatformOperations {
         let read = effects.clone();
         let save = effects.clone();
@@ -238,8 +225,8 @@ impl TestEffects {
         }
     }
 
-    /// Create a held execute result. The returned sender controls when the
-    /// execute future completes. Push it before triggering the execute call.
+    /// Held results are used in queue order, so call this before the code under
+    /// test runs `execute`.
     pub fn hold_execute(
         &mut self,
     ) -> futures::channel::oneshot::Sender<anyhow::Result<std::process::Output>> {
@@ -249,7 +236,6 @@ impl TestEffects {
     }
 }
 
-/// Size limits with no bound on either axis.
 pub fn no_size_limits<U>() -> crate::SizeLimits<U> {
     crate::SizeLimits {
         min_width: None,
@@ -259,19 +245,16 @@ pub fn no_size_limits<U>() -> crate::SizeLimits<U> {
     }
 }
 
-/// Records keymap publications and mode switches for test assertions.
 #[derive(Default)]
 pub struct RecordingKeymap {
     /// Mode switches in call order.
     pub switched: Vec<String>,
-    /// Current bound keystrokes by mode.
     pub bound: HashMap<String, HashSet<Keystroke>>,
     /// Number of `update_keymaps` calls.
     pub publications: usize,
 }
 
 impl RecordingKeymap {
-    /// Sorted `"mode keystroke"` pairs from the current bound keymaps.
     pub fn published(&self) -> Vec<String> {
         let mut published: Vec<String> = self
             .bound
@@ -298,8 +281,6 @@ impl KeymapEffects for Rc<RefCell<RecordingKeymap>> {
     }
 }
 
-/// Renders `layouts` through the production save into a scratch file and
-/// returns the written text.
 fn rendered_layout(layouts: &crate::PreferredLayouts) -> String {
     let directory = tempfile::tempdir().expect("the test layout directory should be created");
     let path = directory.path().join("layout.lua");

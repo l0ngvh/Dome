@@ -51,14 +51,6 @@ mod test_reads {
     use super::*;
 
     impl OverlayPlacements {
-        pub(in crate::platform::windows) fn retained_borders(&self) -> &HashSet<WindowHandle> {
-            &self.retained_borders
-        }
-
-        pub(in crate::platform::windows) fn border_ids(&self) -> Vec<WindowHandle> {
-            self.borders.iter().map(|border| border.id).collect()
-        }
-
         pub(in crate::platform::windows) fn border_corner_radius(
             &self,
             id: WindowHandle,

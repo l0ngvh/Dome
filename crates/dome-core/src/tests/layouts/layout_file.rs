@@ -6,7 +6,10 @@ use insta::assert_snapshot;
 use crate::core::{FractionalLength, LimitObservation, LimitUpdate};
 use crate::tests::fixtures::saved_layout::SavedLayout;
 use crate::tests::fixtures::{TestDome, is_float, is_tiled, monitor, tiling_rectangle, window};
-use crate::{MonitorHandle, PixelRect, publication::WorkspaceEntry};
+use crate::{
+    MonitorHandle, PixelRect,
+    publication::{MonitorLayout, WorkspaceEntry},
+};
 
 const HAND_WRITTEN: &str = "-- hand-written\nreturn {}\n";
 
@@ -41,9 +44,9 @@ return {
         { bundle_id = "com.editor" },
         { aumid = "Mail" },
       } },
-      secondary = {
+      secondary = { display = "tiling", children = {
         { class = "Notes" },
-      },
+      } },
     },
   },
   ["primary"] = {
@@ -53,6 +56,31 @@ return {
   },
 }
 "#;
+
+#[test]
+fn master_pane_display_accepts_tiling_and_tabbed() {
+    for (display, expected_tabs) in [("tiling", 0), ("tabbed", 1)] {
+        let layout = format!(
+            "return {{ primary = {{ ['0'] = {{ layout = 'master', master_count = 2, master = {{ display = '{display}', children = {{ {{ title = 'a' }}, {{ title = 'b' }} }} }} }} }} }}"
+        );
+        let mut dome = TestDome::with_layout("return { layout = 'master' }", &layout);
+        dome.open_focused(window("a"));
+        dome.open_focused(window("b"));
+        let state = dome.published_state();
+        let monitor = state
+            .monitors
+            .iter()
+            .find(|monitor| monitor.handle == MonitorHandle::new(0))
+            .unwrap();
+        let MonitorLayout::Tiled {
+            tabbed_containers, ..
+        } = &monitor.layout
+        else {
+            panic!("master pane must publish a tiled monitor layout");
+        };
+        assert_eq!(tabbed_containers.len(), expected_tabs, "display={display}");
+    }
+}
 
 #[test]
 fn open_and_focus_matching_free_slot_places_window_on_slot_workspace() {
@@ -593,9 +621,9 @@ fn apply_layout_resets_parked_workspace_from_origin_monitor_entry() {
         },
         ["work"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w0" },
-          },
+          } },
         },
       },
       ["primary"] = {
@@ -1458,13 +1486,13 @@ fn reload_with_new_default_strategy_reaches_only_new_workspaces() {
         },
         ["1"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w2" },
-          },
-          secondary = {
+          } },
+          secondary = { display = "tiling", children = {
             { title = "w3" },
             { title = "w4" },
-          },
+          } },
         },
         ["2"] = {
           layout = "scrolling",

@@ -147,8 +147,6 @@ pub(in crate::platform::windows) fn tab_placements_from_logical(
     result
 }
 
-/// Borders go only to windows whose native appearance is known and not hidden, and take the
-/// native corner radius.
 fn overlay_placements_from_published(
     state: &PublishedState<Physical>,
     scene: &OverlayScene<Physical>,
@@ -255,16 +253,22 @@ mod tests {
         core.step(now);
         handle.insert_window(
             id,
-            Box::new(crate::platform::windows::window_server::WindowMetadata {
-                title: Some("tile".to_owned()),
-                process: "test.exe".to_owned(),
-                process_path: None,
-                class: None,
-                aumid: None,
-                app_name: None,
-            }),
+            dome_core::WindowSnapshot {
+                metadata: Box::new(crate::platform::windows::window_server::WindowMetadata {
+                    title: Some("tile".to_owned()),
+                    process: "test.exe".to_owned(),
+                    process_path: None,
+                    class: None,
+                    aumid: None,
+                    app_name: None,
+                    style: 0,
+                    ex_style: 0,
+                    is_owned: false,
+                }),
+                is_fullscreen: false,
+                limits: dome_core::SnapshotSizeLimits::default(),
+            },
             frame,
-            false,
         );
         let original = core.step(now).state;
         assert!(original.windows.contains_key(&id));
@@ -327,8 +331,6 @@ mod tests {
         assert_eq!(border.corner_radius, FractionalLength::new(7.0));
     }
 
-    /// Publishes the given windows on one 1200x900 monitor at scale 1.5. `tabbed` toggles the
-    /// focused container's layout so Core publishes a real tabbed container.
     fn published_state(windows: &[WindowHandle], tabbed: bool) -> PublishedState<Physical> {
         let effects = Rc::new(RefCell::new(TestEffects::default()));
         effects
@@ -361,16 +363,22 @@ mod tests {
         for &id in windows {
             handle.insert_window(
                 id,
-                Box::new(crate::platform::windows::window_server::WindowMetadata {
-                    title: Some("editor".to_owned()),
-                    process: "editor.exe".to_owned(),
-                    process_path: None,
-                    class: None,
-                    aumid: None,
-                    app_name: None,
-                }),
+                dome_core::WindowSnapshot {
+                    metadata: Box::new(crate::platform::windows::window_server::WindowMetadata {
+                        title: Some("editor".to_owned()),
+                        process: "editor.exe".to_owned(),
+                        process_path: None,
+                        class: None,
+                        aumid: None,
+                        app_name: None,
+                        style: 0,
+                        ex_style: 0,
+                        is_owned: false,
+                    }),
+                    is_fullscreen: false,
+                    limits: dome_core::SnapshotSizeLimits::default(),
+                },
                 PixelRect::<Physical>::new(100, 100, 400, 300),
-                false,
             );
         }
         if tabbed {
@@ -411,8 +419,6 @@ mod tests {
         state
     }
 
-    /// A scene holding `state` whose windows each have a visible native appearance with the
-    /// given corner radius.
     fn scene_with_native_radii(
         state: &PublishedState<Physical>,
         radii: &[(WindowHandle, FractionalLength<dome_core::Logical>)],

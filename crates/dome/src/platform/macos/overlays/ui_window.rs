@@ -14,7 +14,7 @@ use super::window_input::WindowInput;
 use dome_core::Logical;
 pub(super) use dome_core::{Point, Size};
 
-/// macOS enforces the stacking band for the window's lifetime.
+/// The stacking band of a Dome-owned window, relative to normal application windows.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WindowLevel {
     /// Above normal application windows.

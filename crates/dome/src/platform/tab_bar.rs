@@ -18,11 +18,12 @@ pub(super) struct TabTarget {
     pub(super) child: Child,
 }
 
-/// The canvas can be taller than the surface, which clips rather than squashes it.
 #[derive(Clone, PartialEq)]
 pub(super) struct TabBarContent {
     pub(super) scale: f64,
     pub(super) surface_size: FractionalSize<Logical>,
+    /// Can be taller than `surface_size`, in which case the surface clips the canvas
+    /// instead of squashing it.
     pub(super) canvas_size: FractionalSize<Logical>,
     pub(super) border: FractionalLength<Logical>,
     pub(super) tabs: Vec<TabEntry>,
@@ -168,7 +169,7 @@ impl TabPaintContent {
         }
     }
 
-    /// `frame` is the tab bar's rect in window-local logical points.
+    /// `frame` is in window-local coordinates.
     fn paint_tab_bar(
         &self,
         context: &egui::Context,
@@ -298,10 +299,8 @@ fn tab_bar_corner_radius(tab_bar_height: f32) -> f32 {
     effective_radius(tab_bar_height * 0.25, tab_bar_height, tab_bar_height)
 }
 
-/// Keeps the active tab's outer corners matching the tab bar wherever the tab
-/// sits on a tab-bar outer corner. Assumes the tab bar has all four outer
-/// corners rounded with `tab_cr`, so this needs updating in lockstep with the
-/// tab-bar outline.
+/// The active tab lines up with the tab bar outline only while that outline rounds all
+/// four outer corners with `tab_cr`.
 fn active_tab_corner_radius(index: usize, tab_count: usize, tab_cr: f32) -> CornerRadius {
     let r = cr_u8(tab_cr);
     let is_first = index == 0;
@@ -367,6 +366,13 @@ mod tests {
             WindowMatcher {
                 title: Some(self.0.clone()),
                 ..WindowMatcher::default()
+            }
+        }
+        fn hook_fields(&self) -> dome_core::WindowHookFields {
+            dome_core::WindowHookFields {
+                title: Some(self.0.clone()),
+                application: None,
+                platform: None,
             }
         }
     }
@@ -605,9 +611,12 @@ mod tests {
             for (index, title) in ["First", "Second", "Third"].into_iter().enumerate() {
                 handle.insert_window(
                     WindowHandle::new((index + 1) as isize),
-                    Box::new(InputTitle(title.to_owned())),
+                    dome_core::WindowSnapshot {
+                        metadata: Box::new(InputTitle(title.to_owned())),
+                        is_fullscreen: false,
+                        limits: dome_core::SnapshotSizeLimits::default(),
+                    },
                     PixelRect::new(0, 0, 300, 200),
-                    false,
                 );
             }
             handle.set_focus(WindowHandle::new(1));

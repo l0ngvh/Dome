@@ -39,7 +39,10 @@ async fn floating_window_adopts_external_geometry_without_correction() {
                 target: ToggleTarget::Float,
             });
             harness.step();
-            assert_eq!(harness.latest.windows[&id].display_mode, DisplayMode::Float);
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(DisplayMode::Float)
+            );
 
             for observed in [
                 PixelRect::new(150, 180, 340, 250),

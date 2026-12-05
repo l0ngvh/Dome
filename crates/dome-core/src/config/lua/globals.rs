@@ -1,5 +1,3 @@
-//! Builds the Luau VM and the read-only `dome` global.
-
 use crate::config::overrides::environment_variable_name;
 use crate::config::{Keystroke, Modifiers};
 
@@ -10,16 +8,16 @@ const DEFAULT_LUA: &str = include_str!("../../../../../resources/default.lua");
 const MODIFIER_ADD_ERROR: &str =
     "a modifier joins only with another modifier or a key, such as Space or \"h\"";
 
-// A lossy conversion would fold two distinct byte sequences onto one key, so the
-// second binding would replace the first.
+// A lossy conversion would map two different byte sequences to the same key
+// name.
 const KEY_NAME_ERROR: &str = "a key name must be non-empty valid UTF-8";
 
 const DEFAULT_MODIFIER_ERROR: &str = "dome.with_default_modifier accepts only Meta or Alt";
 
 const LOG_VALUE_ERROR: &str = "a logged value must convert to a string through tostring";
 
-// The intern tables live in the named registry rather than in a global, so a
-// sandboxed config can neither read them nor replace them.
+// Lua code cannot reach the named registry, so a config can neither read nor
+// replace a table stored under this name.
 const MODIFIER_INTERN_TABLE: &str = "dome.interned_modifiers";
 
 const KEYSTROKE_INTERN_TABLE: &str = "dome.interned_keystrokes";
@@ -127,6 +125,7 @@ pub(in crate::config) fn new_vm() -> mlua::Result<mlua::Lua> {
         globals.set(name, interned_keystroke(&lua, Modifiers::empty(), key)?)?;
     }
 
+    super::hooks::register_constants(&lua)?;
     lua.sandbox(true)?;
     Ok(lua)
 }
@@ -139,9 +138,9 @@ impl mlua::UserData for Modifier {
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(this.0.to_string())
         });
-        // Takes both operands rather than a `self`, so a reversed `"h" + Meta`
-        // produces a domain error from the guard below instead of mlua's own
-        // extraction error for `self`.
+        // Lua calls `__add` on the right operand when the left one has no
+        // metamethod, so a reversed `"h" + Meta` arrives here with a string as
+        // `lhs`.
         methods.add_meta_function(
             mlua::MetaMethod::Add,
             |lua, (lhs, rhs): (mlua::Value, mlua::Value)| {
@@ -180,8 +179,6 @@ impl mlua::UserData for Modifier {
     }
 }
 
-// Reports an unsupported target under its own name rather than folding it into
-// "windows", so a config branching on `dome.os` takes neither platform's arm.
 fn host_os() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos"
@@ -193,9 +190,8 @@ fn host_os() -> &'static str {
 }
 
 fn log_function(lua: &mlua::Lua, emit: fn(&str)) -> mlua::Result<mlua::Function> {
-    // Luau's `tostring` rather than `mlua::Value::to_string`, so a number reads
-    // the way `print` shows it and a string that is not valid UTF-8 is logged
-    // lossily instead of raising an error.
+    // Luau's `tostring` is used instead of `mlua::Value::to_string` to match the
+    // number format of `print` and to accept a string that is not valid UTF-8.
     let tostring: mlua::Function = lua.globals().get("tostring")?;
     let pcall: mlua::Function = lua.globals().get("pcall")?;
     lua.create_function(move |lua, values: mlua::Variadic<mlua::Value>| {
@@ -219,10 +215,8 @@ fn log_function(lua: &mlua::Lua, emit: fn(&str)) -> mlua::Result<mlua::Function>
     })
 }
 
-// One userdata per bit pattern. Interning makes `Cmd` the very same value as
-// `Meta`, so Lua's own identity equality answers an alias comparison.
-// Interning also stops a keymap table from holding one modifier set under two
-// aliases.
+/// Aliases such as `Cmd` and `Meta` get the same userdata, so Lua's identity
+/// equality finds them equal.
 fn interned_modifier(lua: &mlua::Lua, modifiers: Modifiers) -> mlua::Result<mlua::AnyUserData> {
     let table: mlua::Table = lua.named_registry_value(MODIFIER_INTERN_TABLE)?;
     let bits = modifiers.bits();

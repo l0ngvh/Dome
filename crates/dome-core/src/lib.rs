@@ -18,8 +18,10 @@ pub use publication::{
 };
 
 pub use core::{
-    ContainerId, Direction, LimitObservation, LimitUpdate, PreferredLayouts, ReportedMonitor,
-    WindowMatcher, WindowMetadata, WorkspaceId, pattern_matches,
+    AttributeValue, ContainerId, Direction, InitialWindowObservation, LimitObservation,
+    LimitUpdate, PartialWindowMetadata, PreferredLayouts, ReportedMonitor, SnapshotSizeLimits,
+    WindowAttributes, WindowHookFields, WindowHookPlatformFields, WindowMatcher, WindowMetadata,
+    WindowMode, WindowSnapshot, WorkspaceId, pattern_matches,
 };
 use dome_ipc::action;
 

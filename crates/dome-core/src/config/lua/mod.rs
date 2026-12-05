@@ -12,6 +12,7 @@ use crate::geometry::ReservedArea;
 mod actions;
 pub(crate) mod deserializer;
 mod globals;
+pub(crate) mod hooks;
 mod task;
 
 pub(super) use globals::new_vm;
@@ -19,7 +20,9 @@ pub(super) use globals::new_vm;
 pub struct PlatformOperations {
     pub read_file: Box<ReadFile>,
     pub save_layout: Box<SaveLayout>,
-    /// Submits the command before returning. Dropping the future does not cancel submission.
+    /// Runs a command with the given environment variables and returns a future of
+    /// its output. The function submits the command before it returns, and dropping
+    /// the future does not cancel the submission.
     pub execute: Box<Execute>,
     pub launch_completion: Box<LaunchCompletion>,
     pub set_log_level: Box<dyn Fn(LogLevel)>,
@@ -32,16 +35,17 @@ pub trait KeymapEffects {
     fn update_keymaps(&mut self, keymaps: HashMap<String, HashSet<Keystroke>>);
 }
 
-/// Everything a Lua action can ask of Core. Each call applies its change
-/// before it returns.
 pub(crate) trait ActionTarget {
-    /// `now` is the time the action applies at.
+    /// `now` is the time the action takes effect. The change is applied before
+    /// the method returns.
     fn handle_tiling_action(&self, action: TilingAction, now: Instant) -> anyhow::Result<()>;
+    /// Core has acted on the request by the time this method returns.
     fn close(&self) -> anyhow::Result<()>;
+    /// Core has acted on the request by the time this method returns.
     fn exit(&self) -> anyhow::Result<()>;
+    /// Core has acted on the request by the time this method returns.
     fn switch_mode(&self, name: &str) -> anyhow::Result<()>;
-    /// The outer error means Core has stopped. The future resolves to the
-    /// command's output or its failure.
+    /// The outer error means Core has stopped.
     fn execute(
         &self,
         command: &str,
@@ -56,6 +60,8 @@ pub(crate) struct LuaRuntime {
     layout_path: String,
     actions: Option<mlua::Table>,
     platform_operations: Option<PlatformOperations>,
+    on_window_detected: Option<mlua::Function>,
+    on_window_state_changed: Option<mlua::Function>,
 }
 
 impl LuaRuntime {
@@ -167,6 +173,18 @@ impl LuaRuntime {
             .expect("platform operations installed")
     }
 
+    pub(crate) fn lua_vm(&self) -> &mlua::Lua {
+        &self.lua
+    }
+
+    pub(crate) fn on_window_detected(&self) -> Option<&mlua::Function> {
+        self.on_window_detected.as_ref()
+    }
+
+    pub(crate) fn on_window_state_changed(&self) -> Option<&mlua::Function> {
+        self.on_window_state_changed.as_ref()
+    }
+
     fn from_loaded(
         lua: mlua::Lua,
         loaded: LoadedConfig,
@@ -182,6 +200,8 @@ impl LuaRuntime {
                 layout_path,
                 actions: None,
                 platform_operations: None,
+                on_window_detected: loaded.on_window_detected,
+                on_window_state_changed: loaded.on_window_state_changed,
             },
             loaded.config,
         )
@@ -219,7 +239,8 @@ type LaunchCompletion =
     dyn Fn(&str, &HashMap<String, String>) -> LocalBoxFuture<'static, anyhow::Result<()>>;
 
 struct Binding {
-    // Function and Table carry weak VM handles. Invocation owns the VM until cancellation or completion.
+    // Keeps the Lua VM alive, because `mlua::Function` and `mlua::Table` hold only weak
+    // references to the VM.
     lua: mlua::Lua,
     function: mlua::Function,
     actions: mlua::Table,

@@ -84,10 +84,8 @@ pub(in crate::platform) struct Renderer {
 }
 
 pub(in crate::platform::macos) struct WgpuContext {
-    /// `instance` and `adapter` are used only to build the surface at construction.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
-    /// `device` and `queue` outlive the surface, so the renderer keeps an `Arc` to each.
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
 }
@@ -182,8 +180,8 @@ impl Renderer {
         result.expect("egui paint ran")
     }
 
-    /// `content` must not already back another surface. The renderer retains it until
-    /// after the GPU surface has been released.
+    /// `content` must not already back another surface. The renderer keeps `content` alive until
+    /// after the GPU surface is released.
     fn new(
         gpu: &WgpuContext,
         content: NativeContent,
@@ -285,8 +283,8 @@ impl NativeContent {
     }
 
     fn begin_present(&self) {
-        // Disable Core Animation's implicit crossfade so the surface swap is atomic.
         CATransaction::begin();
+        // Without this, Core Animation crossfades from the old frame to the new one.
         CATransaction::setDisableActions(true);
     }
 
@@ -301,11 +299,10 @@ fn configure_layer(surface: &wgpu::Surface<'static>) {
             return;
         };
         let layer = hal_surface.render_layer().lock();
-        // Route present() through the caller's CATransaction so begin_present can suppress
-        // the crossfade.
+        // Each present() then takes effect when the enclosing Core Animation transaction
+        // commits, so that transaction's disabled actions apply to the frame swap.
         layer.setPresentsWithTransaction(true);
-        // wgpu-hal's PostMultiplied branch already sets this. Re-assert so a future
-        // wgpu-hal change cannot silently break blending.
+        // Core Animation blends a layer with the content below only when the layer is non-opaque.
         layer.setOpaque(false);
     }
 }

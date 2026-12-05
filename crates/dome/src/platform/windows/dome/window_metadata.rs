@@ -20,6 +20,22 @@ impl dome_core::WindowMetadata for WindowMetadata {
         Box::new(self.clone())
     }
 
+    fn hook_fields(&self) -> dome_core::WindowHookFields {
+        dome_core::WindowHookFields {
+            title: self.title.clone(),
+            application: self.app_name(),
+            platform: Some(dome_core::WindowHookPlatformFields::Windows {
+                process: self.process.clone(),
+                process_path: self.process_path.clone(),
+                class: self.class.clone(),
+                aumid: self.aumid.clone(),
+                style: self.style,
+                ex_style: self.ex_style,
+                is_owned: self.is_owned,
+            }),
+        }
+    }
+
     fn matches_window_matcher(&self, matcher: &WindowMatcher) -> bool {
         let app = self.app_name.as_deref();
         let title = self.title.as_deref();

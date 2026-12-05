@@ -1,17 +1,3 @@
-// Dome Windows resource build script.
-//
-// On Windows targets, compiles `../../resources/windows/dome.rc` into a linkable
-// resource object via the `embed-resource` crate. This embeds the PMv2
-// application manifest (so DPI awareness is set before any DLL code runs)
-// and the application icon into dome.exe.
-//
-// On non-Windows targets, this script is a no-op.
-//
-// Cross-compile prerequisite (macOS -> x86_64-pc-windows-gnu):
-// `embed-resource` invokes `windres` for GNU targets. Install mingw-w64
-// (`brew install mingw-w64`) so `x86_64-w64-mingw32-windres` is on PATH.
-// Without it, the build fails fast per the `.manifest_required()` call below.
-
 use std::env;
 
 fn main() {
@@ -25,8 +11,8 @@ fn main() {
         return;
     }
 
-    // `manifest_required()` turns a missing windres/rc.exe into a build error
-    // instead of silently producing an EXE with no manifest.
+    // Cross-compiling from macOS to x86_64-pc-windows-gnu needs
+    // `x86_64-w64-mingw32-windres` on PATH, from `brew install mingw-w64`.
     embed_resource::compile("../../resources/windows/dome.rc", embed_resource::NONE)
         .manifest_required()
         .unwrap();

@@ -173,9 +173,8 @@ pub(super) fn replay(
     capture_panic(|| replay_without_capture(ops, make_dome))
 }
 
-/// Shrink the recorded operations, then the embedded preferred-tree payloads of
-/// retained operations, accepting only reductions that reproduce the `target`
-/// failure signature.
+/// The result still fails with the `target` signature, and removing any one operation or
+/// shrinking any preferred-layout tree in it would lose that failure.
 pub(super) fn shrink_ops(
     window_ops: Vec<RecordedOp>,
     target: &FailureSignature,
@@ -197,10 +196,6 @@ pub(super) fn shrink_ops(
     }
 }
 
-/// Shrinks the payload of the first op whose payload is reducible, returning
-/// `None` when no payload could be reduced. Op-level `ddmin` can only delete a
-/// whole op, so an op the failure needs keeps whatever payload it was recorded
-/// with unless it is shrunk here.
 pub(super) fn shrink_op_payloads(
     window: &[RecordedOp],
     mut reproduces: impl FnMut(&[RecordedOp]) -> bool,

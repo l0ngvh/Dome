@@ -51,7 +51,6 @@ pub(super) fn generate_tree_ops(
     });
 
     let mut next_leaf_id = 1usize;
-    // Stable anchor order is required for deterministic seeded replay.
     let mut container_ids: Vec<usize> = Vec::new();
     let mut container_counter: usize = 0;
     let mut leaves_created = 1usize;
@@ -86,8 +85,8 @@ pub(super) fn generate_tree_ops(
 
         if container_ids.contains(&anchor) {
         } else {
-            // Generated container identifiers must stay in step with the
-            // containers reconstruction creates by wrapping leaf anchors.
+            // Anchoring on a leaf creates a new container, which needs the next
+            // container identifier.
             let container_id = CONTAINER_BASE + container_counter;
             container_counter += 1;
             container_ids.push(container_id);
@@ -195,7 +194,6 @@ pub(super) fn reconstruct_tree(ops: &[PrefTreeBuildOp]) -> Option<TreeLayoutNode
     build_node_recursive(root_id, &leaves, &containers)
 }
 
-/// Lua layout source that applies the recorded workspace on every monitor.
 pub(super) fn preferred_layout_everywhere(dome: &mut TestDome, op: &RecordedOp) -> String {
     let (name, workspace) = preferred_workspace(op);
     let mut source = String::from("return {\n");
@@ -210,7 +208,6 @@ pub(super) fn preferred_layout_everywhere(dome: &mut TestDome, op: &RecordedOp) 
     source
 }
 
-/// The recorded workspace name and its Lua layout entry.
 pub(super) fn preferred_workspace(op: &RecordedOp) -> (&str, String) {
     let RecordedOp::ApplyPreferredLayouts {
         workspace_name,
@@ -297,14 +294,14 @@ fn lua_title(title: &str) -> String {
     format!("{{ title = {} }}", lua_string(title))
 }
 
-/// A Lua string literal. Control characters use a three-digit decimal escape
-/// so that a following digit cannot extend the escape.
 fn lua_string(text: &str) -> String {
     let mut literal = String::from("\"");
     for character in text.chars() {
         match character {
             '"' => literal.push_str("\\\""),
             '\\' => literal.push_str("\\\\"),
+            // Lua reads up to three digits after a backslash as one escape, so a shorter
+            // escape would absorb a digit that follows the control character.
             character if character.is_ascii_control() => {
                 literal.push_str(&format!("\\{:03}", character as u32));
             }
@@ -315,8 +312,6 @@ fn lua_string(text: &str) -> String {
     literal
 }
 
-/// Most trees stay small so that `ApplyPreferredLayouts` ops do not take most of the
-/// run time of a smoke run.
 pub(super) fn sync_tree_max_leaves(rng: &mut ChaCha8Rng) -> usize {
     if rng.random_bool(0.8) {
         rng.random_range(2..=5)

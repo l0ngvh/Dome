@@ -16,11 +16,13 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MonitorFromRect, MonitorFromWindow, RGN_ERROR,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
@@ -28,12 +30,13 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
-    IsWindowArranged, IsWindowVisible, IsZoomed, MINMAXINFO, PostMessageW, SET_WINDOW_POS_FLAGS,
-    SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETMINMAXINFO,
-    WM_GETTEXT, WM_GETTEXTLENGTH, WS_CAPTION, WS_THICKFRAME,
+    EnumThreadWindows, EnumWindows, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowArranged, IsWindowVisible, IsZoomed,
+    MINMAXINFO, PostMessageW, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_GETMINMAXINFO, WM_GETTEXT, WM_GETTEXTLENGTH,
+    WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 
@@ -55,7 +58,8 @@ const SMALL_RADIUS: FractionalLength<Logical> = FractionalLength::new(4.0);
 
 const MSG_TIMEOUT_MS: u32 = 100;
 
-/// A buggy WndProc can return garbage from WM_GETTEXTLENGTH.
+/// The value counts UTF-16 code units. A faulty window procedure can report any
+/// length from `WM_GETTEXTLENGTH`.
 const MAX_WINDOW_TITLE_U16: usize = 32 * 1024;
 
 const MAX_VERSION_INFO_BYTES: usize = 1 << 20;
@@ -95,14 +99,55 @@ where
 impl ExternalHwnd {
     pub(super) fn pid(&self) -> u32 {
         let mut pid = 0u32;
-        // Non-blocking thread/process-map lookup, safe on external HWNDs.
-        // Returns 0 on a zombie HWND (window already destroyed). 0 is never a
-        // valid Windows pid, so callers can use it as an unambiguous sentinel.
+        // The lookup does not send a message to the window, so it cannot block on
+        // another process. The process ID stays 0 when the window is already
+        // destroyed, and Windows never assigns 0 to a real process.
         unsafe { GetWindowThreadProcessId(self.0, Some(&mut pid)) };
         if pid == 0 {
             tracing::debug!(window_handle = %crate::platform::windows::win32::window_handle(self.0), operation = "GetWindowThreadProcessId", reason = "window_unavailable", "Native process identity unavailable");
         }
         pid
+    }
+
+    pub(super) fn is_message_only(&self) -> bool {
+        let parent = unsafe { GetAncestor(self.0, GA_PARENT) };
+        !parent.0.is_null()
+            && ExternalHwnd::new(parent)
+                .get_class_name()
+                .is_some_and(|class_name| class_name == "Message")
+    }
+
+    pub(super) fn is_elevated(&self) -> bool {
+        let pid = self.pid();
+        if pid == 0 {
+            return true;
+        }
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return true;
+        };
+        let process = unsafe { Owned::new(process) };
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if unsafe { OpenProcessToken(*process, TOKEN_QUERY, &mut token) }.is_err() {
+            return true;
+        }
+        let token = unsafe { Owned::new(token) };
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        if unsafe {
+            GetTokenInformation(
+                *token,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        }
+        .is_err()
+        {
+            return true;
+        }
+        elevation.TokenIsElevated != 0
     }
 
     pub(super) fn place_retained(
@@ -112,7 +157,7 @@ impl ExternalHwnd {
         invisible_border: (i32, i32, i32, i32),
         dpi_unaware: bool,
         landing_monitor_dpi: u32,
-    ) {
+    ) -> anyhow::Result<()> {
         let hwnd = self.0;
         tracing::trace!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "place_retained", target = ?rect, ?z, ?invisible_border, dpi_unaware, landing_monitor_dpi, "Preparing retained placement");
         let old = get_pixel_rect(hwnd);
@@ -136,25 +181,27 @@ impl ExternalHwnd {
             let (logical_near, logical_far) = to_logical_points(landing_monitor_dpi, near, far);
             let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
             if !previous.0.is_null() {
-                issue_window_position(hwnd, insert_after, logical_near, logical_far, flags);
+                let result =
+                    issue_window_position(hwnd, insert_after, logical_near, logical_far, flags);
                 if unsafe { SetThreadDpiAwarenessContext(previous) }
                     .0
                     .is_null()
                 {
                     tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "restore_dpi_awareness_context", "Failed to restore thread DPI awareness after placement");
                 }
+                result?;
                 propagate_owned_windows(hwnd, old, near);
-                return;
+                return Ok(());
             }
             tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "SetThreadDpiAwarenessContext", reason = "context_swap_failed", "Placement will use physical coordinates without target context");
         }
-        issue_window_position(hwnd, insert_after, near, far, flags);
+        issue_window_position(hwnd, insert_after, near, far, flags)?;
         propagate_owned_windows(hwnd, old, near);
+        Ok(())
     }
 
-    /// Compensates for invisible borders (the gap between `GetWindowRect` and
-    /// `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`) and moves any thread-owned
-    /// child windows by the same delta.
+    /// `rect` is the visible frame, which excludes the invisible borders that lie between
+    /// `GetWindowRect` and `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`.
     pub(super) fn set_position(&self, z: NativeWindowOrder, rect: PixelRect<Physical>) {
         let hwnd = self.0;
         let old = get_pixel_rect(hwnd);
@@ -174,7 +221,7 @@ impl ExternalHwnd {
             flags |= SWP_NOZORDER;
         }
 
-        place_window(hwnd, insert_after, near, far, flags);
+        let _ = place_window(hwnd, insert_after, near, far, flags);
 
         let delta_x = near.x() - old.x();
         let delta_y = near.y() - old.y();
@@ -209,12 +256,12 @@ impl ExternalHwnd {
         }
     }
 
-    pub(super) fn set_z_order(&self, z: NativeWindowOrder) {
-        let _ = write_z_order(self.0, z);
+    pub(super) fn set_z_order(&self, z: NativeWindowOrder) -> anyhow::Result<()> {
+        write_z_order(self.0, z)
     }
 
-    pub(super) fn move_offscreen(&self) {
-        move_window_offscreen(self.0);
+    pub(super) fn move_offscreen(&self) -> anyhow::Result<()> {
+        move_window_offscreen(self.0)
     }
 
     pub(super) fn show_cmd(&self, cmd: ShowCmd) -> anyhow::Result<()> {
@@ -222,7 +269,8 @@ impl ExternalHwnd {
             ShowCmd::Restore => SW_RESTORE,
             ShowCmd::Minimize => SW_MINIMIZE,
         };
-        // ShowWindowAsync reports issuance, unlike ShowWindow's previous visibility.
+        // Microsoft documents that ShowWindowAsync returns nonzero when the operation started.
+        // Its return value does not report the previous visibility, as ShowWindow's does.
         let issued = unsafe { ShowWindowAsync(self.0, sw) }.as_bool();
         if issued {
             tracing::debug!(window_handle = %crate::platform::windows::win32::window_handle(self.0), operation = "ShowWindowAsync", command = ?cmd, result = "issued", "Native visibility request issued, awaiting observation");
@@ -248,19 +296,16 @@ impl ExternalHwnd {
                 size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             )
         };
-        // The attribute exists from Windows 11 build 22000. Earlier builds reject it and draw
-        // square corners.
+        // Windows builds before Windows 11 build 22000 reject this attribute and draw square
+        // corners, so a failed read means square corners.
         if read.is_err() {
             return FractionalLength::ZERO;
         }
-        // Microsoft lists these as states that are never rounded, even when the app
-        // asks for rounding. Microsoft also lists a layered window with per-pixel
-        // alpha, but `WS_EX_LAYERED` also marks a window that uses one alpha over
-        // the whole window, so a layered window can be round or square. This check
-        // skips the style, so the preference and the frame styles decide whether a
-        // layered window is round. A wrong guess then puts a round border around a
-        // square window, which looks better than a square border around a round
-        // one.
+        // Microsoft documents that Windows never rounds a maximized window, an
+        // arranged (snapped) window, or a window with a region, even when the app
+        // asks for rounding. Microsoft also lists a layered window with per-pixel alpha,
+        // but `WS_EX_LAYERED` also marks a window with one alpha for the whole window, so
+        // a layered window can be round or square and the style is not tested.
         if self.is_maximized()
             || unsafe { IsWindowArranged(hwnd) }.as_bool()
             || unsafe { GetWindowRgnBox(hwnd, &mut RECT::default()) } != RGN_ERROR
@@ -290,23 +335,25 @@ impl ExternalHwnd {
 }
 
 impl ExternalHwnd {
+    pub(super) fn read_native_state_inline(
+        &self,
+    ) -> crate::platform::windows::window_server::NativeWindowState {
+        self.read_native_state_values()
+    }
+
     pub(super) fn read_native_state(
         &self,
         _marker: &DispatcherMarker,
     ) -> crate::platform::windows::window_server::NativeWindowState {
-        let hwnd = self.0;
-        crate::platform::windows::window_server::NativeWindowState {
-            visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
-            minimized: self.is_minimized(),
-            cloaked: is_cloaked(hwnd),
-            is_root: unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd,
-            style: unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32,
-            extended_style: unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32,
-        }
+        self.read_native_state_values()
     }
 
     pub(super) fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.0) }.as_bool()
+    }
+
+    pub(super) fn is_owned(&self) -> bool {
+        unsafe { GetWindow(self.0, GW_OWNER) }.is_ok_and(|h| !h.is_invalid())
     }
 
     pub(super) fn get_window_title(&self, _marker: &DispatcherMarker) -> Option<String> {
@@ -345,7 +392,7 @@ impl ExternalHwnd {
         if ret == LRESULT(0) {
             return None;
         }
-        // Clamp a buggy WndProc that reports copied > buf.len().
+        // A faulty window procedure can report more characters copied than the buffer holds.
         let end = copied.min(buf.len());
         if end == 0 {
             return None;
@@ -357,7 +404,6 @@ impl ExternalHwnd {
         get_executable_path(self.0)
     }
 
-    /// A failed or timed-out read reports `Unchanged`, leaving core's stored limits alone.
     pub(super) fn get_size_constraints(
         &self,
         _marker: &DispatcherMarker,
@@ -384,6 +430,7 @@ impl ExternalHwnd {
             } else {
                 tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "WM_GETMINMAXINFO", error_code = error.0, timeout_ms = MSG_TIMEOUT_MS, "Native constraint read failed or timed out");
             }
+            // The default observation leaves every limit `Unchanged`.
             return LimitObservation::default();
         }
         let scale = target_scale_to_physical(hwnd);
@@ -398,8 +445,6 @@ impl ExternalHwnd {
         }
     }
 
-    /// Returns the DWM extended frame bounds in physical pixels. Falls back to
-    /// `GetWindowRect` if the DWM attribute is unavailable.
     pub(super) fn get_visible_rect(&self) -> PixelRect<Physical> {
         let hwnd = self.0;
         let mut frame_rect = RECT::default();
@@ -494,7 +539,6 @@ impl ExternalHwnd {
         get_invisible_border(self.0)
     }
 
-    // `MonitorFromWindow` is non-blocking and safe to call on external HWNDs.
     pub(super) fn get_monitor(&self) -> MonitorHandle {
         crate::platform::windows::win32::monitor_handle(unsafe {
             MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST)
@@ -539,17 +583,27 @@ impl ExternalHwnd {
             result
         }
     }
+
+    fn read_native_state_values(
+        &self,
+    ) -> crate::platform::windows::window_server::NativeWindowState {
+        let hwnd = self.0;
+        crate::platform::windows::window_server::NativeWindowState {
+            visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            minimized: self.is_minimized(),
+            cloaked: is_cloaked(hwnd),
+            is_root: unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd,
+            style: unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32,
+            extended_style: unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32,
+        }
+    }
 }
 
-/// Because Dome is Per-Monitor v2 DPI-aware (see `resources/windows/dome.manifest`),
-/// GetWindowRect returns physical pixels regardless of the target HWND's own DPI
-/// awareness. Windows virtualizes the return based on the CALLER's awareness, not the
-/// target's, and this holds for windows owned by other processes, which is the case
-/// Dome depends on.
+/// The result is physical only while `resources/windows/dome.manifest` keeps Dome
+/// Per-Monitor v2 aware, because Windows scales the rectangle `GetWindowRect` reports by
+/// the caller's DPI awareness.
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-physicaltologicalpointforpermonitordpi
 /// https://stackoverflow.com/a/37829235
-///
-/// WM_GETMINMAXINFO is NOT virtualized the same way. See `target_scale_to_physical`.
 fn get_pixel_rect(hwnd: HWND) -> PixelRect<Physical> {
     let mut rect = RECT::default();
     if let Err(e) = unsafe { GetWindowRect(hwnd, &mut rect) } {
@@ -558,19 +612,16 @@ fn get_pixel_rect(hwnd: HWND) -> PixelRect<Physical> {
         } else {
             tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), error = %e, operation = "GetWindowRect", "Native geometry read failed");
         }
-        // Dome rejects observations with zero extent.
         return rect_to_pixel_rect(rect);
     }
     rect_to_pixel_rect(rect)
 }
 
-/// Deliberately omits `SWP_NOZORDER` so the z-drop to HWND_BOTTOM takes effect. This ensures
-/// offscreen windows cannot occlude visible windows and the reposition does not
-/// steal foreground activation.
-fn move_window_offscreen(hwnd: HWND) {
-    if let Err(e) = unsafe {
+fn move_window_offscreen(hwnd: HWND) -> anyhow::Result<()> {
+    unsafe {
         SetWindowPos(
             hwnd,
+            // The bottom of the z-order keeps a hidden window from covering a visible one.
             Some(HWND_BOTTOM),
             OFFSCREEN_POS.value(),
             OFFSCREEN_POS.value(),
@@ -578,30 +629,25 @@ fn move_window_offscreen(hwnd: HWND) {
             0,
             SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
         )
-    } {
-        tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), error = %e, operation = "move_offscreen", target_x = OFFSCREEN_POS.value(), target_y = OFFSCREEN_POS.value(), "Native parking request failed");
-    } else {
-        tracing::debug!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "move_offscreen", result = "issued", target_x = OFFSCREEN_POS.value(), target_y = OFFSCREEN_POS.value(), "Native parking request issued, awaiting observation");
     }
+    .map_err(Into::into)
 }
 
-// SAFETY: GetWindowDpiAwarenessContext accepts HWNDs from other processes.
+// SAFETY: Windows allows reading the DPI awareness of a window owned by another process.
 fn target_has_context(hwnd: HWND, ctx: DPI_AWARENESS_CONTEXT) -> bool {
     let target = unsafe { GetWindowDpiAwarenessContext(hwnd) };
     unsafe { AreDpiAwarenessContextsEqual(target, ctx) }.as_bool()
 }
 
-/// Scale from the units WM_GETMINMAXINFO answers in to Dome's physical pixels.
-///
-/// MINMAXINFO fields are filled by the target HWND's wndproc under the
-/// awareness context the HWND was created with. A PMv2 target matches Dome's
-/// caller context and reports physical pixels already. System-aware targets
-/// report in system-DPI units, scaled via GetDpiForWindow. Unaware targets
-/// report in their virtualized space, scaled via the monitor they occupy.
+/// Scale from the units of the target window's WM_GETMINMAXINFO answer to physical pixels.
+/// The target's window procedure fills MINMAXINFO under the DPI awareness context that
+/// the target window was created with.
 fn target_scale_to_physical(hwnd: HWND) -> f64 {
+    // A per-monitor-aware version 2 target already reports physical pixels.
     if target_has_context(hwnd, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {
         return 1.0;
     }
+    // Any other DPI-aware target reports in units of its own window DPI.
     if !target_has_context(hwnd, DPI_AWARENESS_CONTEXT_UNAWARE) {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         return if dpi == 0 {
@@ -611,23 +657,19 @@ fn target_scale_to_physical(hwnd: HWND) -> f64 {
             dpi as f64 / 96.0
         };
     }
-    // An unaware wndproc fills MINMAXINFO in its virtualized space, which
-    // Windows re-materializes at the landing monitor's scale. GetDpiForWindow
-    // reports a constant 96 there regardless of location, so scale by the
-    // monitor the window currently sits on.
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return 1.0;
     }
+    // An unaware window procedure fills MINMAXINFO at the scale of the monitor the
+    // window sits on, while GetDpiForWindow reports 96 for that window wherever it is.
     monitor_effective_dpi(&rect).map_or(1.0, |dpi| dpi as f64 / 96.0)
 }
 
-/// Converts one MINMAXINFO track size into core's limit vocabulary.
-/// Win32 reports a zero track size when the app set no limit on that axis. A positive
-/// track size that does not exceed the invisible frame has no content-box equivalent, so
-/// it is reported as no limit rather than as a zero-sized one.
 fn scaled_track_limit(track: i32, border: i32, scale: f64) -> LimitUpdate<Physical> {
     let track = (track as f64 * scale) as i32;
+    // Win32 reports a zero track size when the app set no limit on that axis, and a track
+    // size within the invisible frame has no content size, so both mean no limit.
     if track <= 0 || track <= border {
         return LimitUpdate::Cleared;
     }
@@ -663,8 +705,8 @@ fn for_each_owned<F: FnMut(HWND)>(hwnd: HWND, callback: F) {
     }
 
     let mut data = (hwnd, callback);
-    // BOOL is FALSE when the callback returns FALSE or no windows are found,
-    // neither of which is an error condition.
+    // Microsoft documents that EnumThreadWindows returns FALSE when the thread has no
+    // windows. That case is not an error here, so the result is ignored.
     unsafe {
         EnumThreadWindows(
             thread_id,
@@ -721,8 +763,6 @@ fn clamp_desc_len(desc_ptr: usize, buf_ptr: usize, buf_len: usize, desc_len: u32
         .min(MAX_FILE_DESCRIPTION_U16)
 }
 
-/// Effective DPI of the nearest monitor to `rect`, or None when either query
-/// fails.
 fn monitor_effective_dpi(rect: &RECT) -> Option<u32> {
     let hmonitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
     if hmonitor.0.is_null() {
@@ -745,55 +785,45 @@ fn to_logical_points(
     (near.to_logical(scale), far.to_logical(scale))
 }
 
-/// Places physical edges in the target's DPI context and restores Dome's context
-/// before returning.
-///
-/// When a window declares itself DPI unaware, Windows rewrites every
-/// SetWindowPos call on it. It first divides each edge by the scale of the
-/// monitor that edge sits on, converting the rect to logical units. It then
-/// multiplies the whole rect by the scale of the monitor the rect mostly sits
-/// on, the anchor monitor, converting back to physical pixels. An edge that
-/// sits on a monitor other than the anchor is therefore net rescaled by the
-/// ratio between the two.
-///
-/// A right edge that sits on a 100% monitor while the rect anchors on a 125%
-/// monitor divides by 1.0 and multiplies by 1.25, so a requested 2563 lands at
-/// 3204. A left edge that sits on a 125% monitor while the rect anchors on a
-/// 100% monitor divides by 1.25 and multiplies by 1.0, so a requested 2565
-/// lands at 2052, dragging the whole window about 500px sideways. Converting
-/// into the target's context and issuing the converted coordinates skips the
-/// rewrite.
 fn place_window(
     hwnd: HWND,
     insert_after: Option<HWND>,
     near: Point<Physical>,
     far: Point<Physical>,
     flags: SET_WINDOW_POS_FLAGS,
-) {
+) -> anyhow::Result<()> {
+    // When a window declares itself DPI unaware, Windows rewrites every SetWindowPos
+    // call on it. Windows first divides each edge by the scale of the monitor that
+    // edge sits on, then multiplies the whole rectangle by the scale of the monitor
+    // the rectangle mostly sits on. An edge on a monitor with another scale lands in
+    // the wrong place, for example a requested 2565 at 2052. A call made from the
+    // target's DPI context with converted coordinates skips the rewrite.
     if target_has_context(hwnd, DPI_AWARENESS_CONTEXT_UNAWARE) {
-        // Resolve the landing monitor while RECT still means physical pixels.
         let rect = RECT {
             left: near.x().value(),
             top: near.y().value(),
             right: far.x().value(),
             bottom: far.y().value(),
         };
+        // The monitor lookup reads physical pixels, so it must run before the thread
+        // switches to the unaware context.
         let (logical_near, logical_far) =
             to_logical_points(monitor_effective_dpi(&rect).unwrap_or(96), near, far);
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
         if !previous.0.is_null() {
-            issue_window_position(hwnd, insert_after, logical_near, logical_far, flags);
+            let result =
+                issue_window_position(hwnd, insert_after, logical_near, logical_far, flags);
             if unsafe { SetThreadDpiAwarenessContext(previous) }
                 .0
                 .is_null()
             {
                 tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "restore_dpi_awareness_context", "Failed to restore thread DPI awareness after placement");
             }
-            return;
+            return result;
         }
         tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "SetThreadDpiAwarenessContext", reason = "context_swap_failed", "Placement will use physical coordinates without target context");
     }
-    issue_window_position(hwnd, insert_after, near, far, flags);
+    issue_window_position(hwnd, insert_after, near, far, flags)
 }
 
 fn issue_window_position<U>(
@@ -802,10 +832,10 @@ fn issue_window_position<U>(
     near: Point<U>,
     far: Point<U>,
     flags: SET_WINDOW_POS_FLAGS,
-) {
+) -> anyhow::Result<()> {
     let width = i32::try_from((far.x() - near.x()).value()).expect("window width out of range");
     let height = i32::try_from((far.y() - near.y()).value()).expect("window height out of range");
-    if let Err(e) = unsafe {
+    unsafe {
         SetWindowPos(
             hwnd,
             insert_after,
@@ -815,19 +845,10 @@ fn issue_window_position<U>(
             height,
             flags,
         )
-    } {
-        tracing::warn!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), error = %e, operation = "SetWindowPos", ?near, ?far, ?flags, "Native placement request failed");
-    } else {
-        tracing::debug!(window_handle = %crate::platform::windows::win32::window_handle(hwnd), operation = "SetWindowPos", result = "issued", ?near, ?far, ?flags, "Native placement request issued, awaiting observation");
     }
+    .map_err(Into::into)
 }
 
-/// Resolves an HWND to the full image path of its owning process.
-///
-/// Returns a nul-terminated `Vec<u16>` suitable for passing directly to Win32
-/// string APIs via `PCWSTR(path.as_ptr())`. Returns `None` when the PID cannot
-/// be resolved (zombie window) or the process handle cannot be opened (elevated
-/// target, system process).
 fn get_executable_path(hwnd: HWND) -> Option<Vec<u16>> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };

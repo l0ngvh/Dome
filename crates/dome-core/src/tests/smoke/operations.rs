@@ -42,15 +42,15 @@ impl SmokeStrategy {
     }
 }
 
-/// A matcher on `DEFAULT_TILING_TITLE` reroutes inserts with that title away from
-/// tiling. Keep these matchers rare to preserve ordinary tiling coverage.
+/// The value stays low because a matcher on `DEFAULT_TILING_TITLE` takes every
+/// default-titled window out of tiling.
 pub(super) const DEFAULT_TITLE_MATCHER_PROBABILITY: f64 = 0.1;
 pub(super) const PREFERRED_TITLE_FLOAT_PROBABILITY: f64 = 0.15;
 pub(super) const PREFERRED_TITLE_FULLSCREEN_PROBABILITY: f64 = 0.1;
 
-/// Inserts and generated matchers share this title pool so each matcher has an
-/// eligible insert title. Sized to cover every identifier the tree and pane
-/// generators can produce.
+/// Number of preferred titles, from `pref-0` upward, shared by inserted windows
+/// and generated matchers. The size must cover every identifier the tree and
+/// pane generators can produce.
 pub(super) const PREF_TITLE_POOL_SIZE: usize = PREF_TREE_MAX_LEAVES;
 
 pub(super) fn pref_title(index: usize) -> String {
@@ -86,13 +86,9 @@ pub(super) fn initial_tiling(strategy: SmokeStrategy) -> TilingConfig {
             maximum_width: SizeConstraint::Pixels(Length::new(0)),
             maximum_height: SizeConstraint::Pixels(Length::new(0)),
         },
-        ignore: Vec::new(),
     }
 }
 
-/// Titles are drawn only from what the harness actually inserts, since a matcher
-/// on anything else is inert. A title can land in both lists, so one window can
-/// match a fullscreen slot and a float slot of the same workspace.
 pub(super) fn generate_matcher_titles(
     rng: &mut ChaCha8Rng,
     preferred_titles: &[String],
@@ -552,9 +548,8 @@ pub(super) fn build_op(
             }
             let workspace_name =
                 workspace_names[rng.random_range(0..workspace_names.len())].clone();
-            // Drawn independently of `current_tiling.layout`, so the named workspace often runs
-            // another strategy than the rest, and a move to another workspace or monitor then
-            // crosses between strategies.
+            // The strategy ignores `current_tiling.layout` on purpose, to cover preferred layouts
+            // that differ from the configured default.
             let strategy = match rng.random_range(0..3u8) {
                 0 => Strategy::PartitionTree,
                 1 => Strategy::Master,

@@ -26,8 +26,8 @@ pub(super) trait WindowOperations {
     ) -> Result<()>;
     fn restore_frame(&self, id: CGWindowID, rect: PixelRect<Logical>) -> Result<()>;
 
-    /// Submits the title-read request before returning an owned reply future.
-    /// The future retains no application owner.
+    /// The request is sent during this call, before the future is polled, and the future holds
+    /// no reference to the application.
     fn read_title(&self, id: CGWindowID) -> LocalBoxFuture<'static, Result<Option<String>>>;
 }
 

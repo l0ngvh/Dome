@@ -1,13 +1,11 @@
-//! No public macOS API returns a window's corner radius, and from macOS 26 the radius varies per
-//! window. macOS 26 draws the corner concentric with the traffic lights, so the close button's
-//! frame predicts the radius. Measured on macOS 26.6 against the private SkyLight radius, this
-//! rule matched 49 of 52 apps. It predicts 16 for Zoom (real 12) and 12 for WezTerm (real 0,
-//! though WezTerm draws its own corner of about 10pt).
+//! No public macOS API reports a window's corner radius, so every radius from this module is an
+//! estimate that can be wrong for some apps. Measured on macOS 26.6, the estimate was correct for
+//! 49 of 52 apps.
 
 use dome_core::{Dimension, FractionalLength, Logical};
 
-/// The radius of a window whose close button carries no signal, such as an Electron app that
-/// places its own traffic lights.
+/// The corner radius, in points, for a window whose close button position does not reveal the
+/// radius. An Electron app that draws its own close, minimize, and zoom buttons is one example.
 pub(in crate::platform::macos) const FALLBACK_CORNER_RADIUS: FractionalLength<Logical> =
     FractionalLength::new(16.0);
 
@@ -24,24 +22,13 @@ const LEGACY_SDK_CORNER_RADIUS: FractionalLength<Logical> = FractionalLength::ne
 /// and a full toolbar.
 const SYSTEM_CLOSE_BUTTON_INSETS: [f64; 3] = [8.0, 12.0, 18.0];
 
-/// Chrome puts its close button at 12, 12.5.
+/// How far, in points, a close button may sit from a system inset and still count as placed by
+/// AppKit. Chrome puts its close button 12 points across and 12.5 points down from the corner.
 const SYSTEM_INSET_TOLERANCE: f64 = 0.5;
 
-/// Half the height of a macOS 26 close button. A concentric corner's radius is the button's inset
-/// plus this.
+/// The value is in points and holds only for apps built against the macOS 26 SDK.
 const CLOSE_BUTTON_HALF_HEIGHT: f64 = 8.0;
 
-/// Guesses a window's corner radius from its close button.
-///
-/// macOS 26 centers the close button on the center of the corner curve. So for a button that
-/// AppKit placed, the radius is the button's inset from the window corner plus half its height.
-/// AppKit always puts the button at one of the system insets, the same distance down as across.
-/// Any other position means the app drew its own button. Such a window gets the fallback, as does
-/// a window with no close button.
-///
-/// Smaller buttons skip the inset check. A mini titlebar button means square corners. A button
-/// from an SDK older than macOS 26 means the legacy radius.
-///
 /// `window_origin` and `close_button` must be in the same screen coordinates. Native fullscreen
 /// windows have square corners. This function does not check for them.
 pub(super) fn corner_radius(
@@ -55,9 +42,11 @@ pub(super) fn corner_radius(
         return FALLBACK_CORNER_RADIUS;
     };
     let height = button.height.logical();
+    // A mini titlebar button means square corners.
     if height < MINI_TITLEBAR_BUTTON_HEIGHT {
         return FractionalLength::ZERO;
     }
+    // A button this small comes from an app built against an SDK older than macOS 26.
     if height < LEGACY_SDK_BUTTON_HEIGHT {
         return LEGACY_SDK_CORNER_RADIUS;
     }
@@ -69,6 +58,8 @@ pub(super) fn corner_radius(
     if (x - y).abs() > 1.0 {
         return FALLBACK_CORNER_RADIUS;
     }
+    // AppKit always puts the close button at one of the system insets. Any other position means
+    // the app drew its own button.
     SYSTEM_CLOSE_BUTTON_INSETS
         .into_iter()
         .find(|inset| (y - inset).abs() <= SYSTEM_INSET_TOLERANCE)

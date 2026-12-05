@@ -7,11 +7,10 @@ use crate::core::partition_tree::TreeLayoutNode;
 use crate::core::scrolling::ColumnConfig;
 use crate::core::{SizeConstraint, Strategy};
 
-/// The `layout.lua` file root. Every workspace entry sits under a monitor key,
-/// which is that monitor's `unique_name`. Both levels are sorted maps, so
-/// repeated exports of one state produce the same bytes.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PreferredLayouts {
+    /// Keyed by each monitor's `unique_name`. The sorted order makes repeated exports of one
+    /// state produce the same bytes.
     monitor: BTreeMap<String, PreferredMonitor>,
 }
 
@@ -144,7 +143,8 @@ pub(super) struct PreferredMaster {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct PreferredScrolling {
-    /// Width of a column that sets none. `None` takes `scrolling.column_width`.
+    /// Width for every column of this workspace that has no width of its own. `None` means
+    /// the global `scrolling.column_width` applies.
     pub(super) column_width: Option<SizeConstraint>,
     pub(super) columns: Vec<ColumnConfig>,
 }

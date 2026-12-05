@@ -1,6 +1,5 @@
-//! Per-run op distribution for the smoke test. A run splits its ops into
-//! stretches. Each stretch draws its op kinds from the weights of one usage
-//! pattern.
+//! Decides how often each operation kind appears in a smoke run. The mix
+//! depends only on the run's seed and changes over the course of the run.
 
 use std::fmt;
 
@@ -16,11 +15,11 @@ const MAX_MEAN_STRETCH_LENGTH: f64 = 2000.0;
 const MIN_WEIGHT_MULTIPLIER: f64 = 0.25;
 const MAX_WEIGHT_MULTIPLIER: f64 = 4.0;
 
-/// `ChaCha8Rng::seed_from_u64` starts on stream 0. Any other stream of the same
-/// seed gives an unrelated sequence.
+/// ChaCha stream that the workload's random generator reads for a seed. Stream 0
+/// is the default after `ChaCha8Rng::seed_from_u64`, and any other stream of the
+/// same seed gives an unrelated sequence.
 const WORKLOAD_STREAM: u64 = 1;
 
-/// Extra inserts give the new config rules new windows to act on.
 const CONFIG_CHANGES_INSERT_TILING_SHARE: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +199,6 @@ struct CategoryShares {
 }
 
 impl CategoryShares {
-    /// `None` for random, which gives every kind the same weight.
     fn of(pattern: Pattern) -> Option<Self> {
         let shares = match pattern {
             Pattern::NormalUse => CategoryShares {
@@ -247,8 +245,6 @@ impl CategoryShares {
     }
 }
 
-/// A category splits its share evenly over its kinds, except `InsertTiling` in
-/// config changes.
 fn base_weight(pattern: Pattern, kind: OpKind) -> f64 {
     let Some(shares) = CategoryShares::of(pattern) else {
         return 1.0;
@@ -280,7 +276,6 @@ fn pattern_distribution(rng: &mut ChaCha8Rng, pattern: Pattern) -> WeightedIndex
     WeightedIndex::new(weights).expect("every weight is positive and finite")
 }
 
-/// After each op, the stretch ends with a chance of one in `mean_stretch_length`.
 fn draw_stretches(
     rng: &mut ChaCha8Rng,
     ops_per_run: usize,

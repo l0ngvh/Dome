@@ -1,17 +1,21 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use dome_core::{Dimension, FractionalCoordinate, FractionalLength, PixelRect, WindowHandle};
+use dome_core::{
+    Dimension, FractionalCoordinate, FractionalLength, PixelRect, WindowHandle, WorkspaceEntry,
+};
 
-use super::{CompositorHarness, INITIAL, PROCESS_ID, observed_window, primary_monitor};
+use super::{
+    CompositorHarness, INITIAL, PROCESS_ID, displayed_entry, observed_window, primary_monitor,
+    representation,
+};
 use crate::action::{Action, ToggleTarget};
 use crate::platform::macos::appkit::tests::ShellCommand;
-use crate::platform::macos::overlays::scene::overlay_placements;
 use crate::platform::macos::window_server::acquire_observed_window;
 use crate::platform::macos::window_server::{
     AppObservation, OrderedWindowSample, SampledWindow, SimulatedWindowServer, WindowNotification,
 };
-use crate::platform::overlay_scene::OverlayScene;
+use crate::platform::overlay_scene::{NativeRepresentation, OverlayScene};
 
 fn external_inventory(reversed: bool) -> OrderedWindowSample {
     let mut front_to_back = vec![
@@ -157,8 +161,14 @@ async fn accepted_floating_geometry_is_published_to_native_scene_appearance() {
             }
             assert_eq!(scene.native_appearance(&id).unwrap().actual_frame, moved);
             assert_eq!(harness.windows.frame(id), moved);
-            let drawing = overlay_placements(&harness.latest, &scene);
-            assert!(drawing.borders().iter().any(|border| border.id() == id));
+            assert!(matches!(
+                displayed_entry(&scene, id),
+                Some(WorkspaceEntry::Float { .. })
+            ));
+            assert!(matches!(
+                representation(&scene, id),
+                Some(NativeRepresentation::RealWindow)
+            ));
             harness.shutdown();
         })
         .await;

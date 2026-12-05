@@ -1,14 +1,16 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use dome_core::{Logical, WindowHandle};
+use dome_core::{Logical, WindowHandle, WorkspaceEntry};
 
-use super::{CompositorHarness, INITIAL, PROCESS_ID, observed_window, primary_monitor};
+use super::{
+    CompositorHarness, INITIAL, PROCESS_ID, displayed_entry, observed_window, primary_monitor,
+    representation,
+};
 use crate::platform::macos::appkit::tests::ShellCommand;
-use crate::platform::macos::overlays::scene::overlay_placements;
 use crate::platform::macos::window_server::acquire_observed_window;
 use crate::platform::macos::window_server::{SimulatedWindowServer, WindowNotification};
-use crate::platform::overlay_scene::OverlayScene;
+use crate::platform::overlay_scene::{NativeRepresentation, OverlayScene};
 
 fn first_window() -> WindowHandle {
     WindowHandle::new(41)
@@ -115,12 +117,17 @@ async fn focus_after_suppression_expires_reaches_core() {
                     .native_appearance(&first_window())
                     .is_some_and(|appearance| appearance.native_focused)
             );
-            assert!(
-                overlay_placements(&harness.latest, &scene)
-                    .borders()
-                    .iter()
-                    .any(|border| border.id() == first_window() && border.is_highlighted())
-            );
+            assert!(matches!(
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Tiling {
+                    is_highlighted: true,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                representation(&scene, first_window()),
+                Some(NativeRepresentation::RealWindow)
+            ));
             harness.shutdown();
         })
         .await;

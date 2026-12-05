@@ -4,7 +4,7 @@ use crate::core::allocator::{Allocator, Node, NodeId};
 use crate::core::matcher::{WindowMatcher, WindowMode};
 use crate::core::node::{WindowId, WindowMetadata, WorkspaceId};
 
-/// One window matcher from a workspace entry in `layout.lua`.
+/// A position in a workspace's `layout.lua` entry that at most one matching window fills.
 #[derive(Debug, Clone)]
 pub(super) struct Slot {
     pub(super) matcher: WindowMatcher,
@@ -72,18 +72,15 @@ impl Slots {
         self.allocator.get(id)
     }
 
-    /// Any free slot matching the window, across every workspace and mode.
     pub(super) fn find_free_slot(&self, metadata: &dyn WindowMetadata) -> Option<SlotId> {
         self.allocator
             .find(|slot| slot.window.is_none() && metadata.matches_window_matcher(&slot.matcher))
     }
 
-    /// The slot held by this window, across every workspace and mode.
     pub(super) fn held_slot(&self, window: WindowId) -> Option<SlotId> {
         self.held_slots.get(&window).copied()
     }
 
-    /// Panics when the slot is already held.
     pub(super) fn hold(&mut self, id: SlotId, window: WindowId) {
         let slot = self.allocator.get_mut(id);
         assert!(
@@ -95,7 +92,6 @@ impl Slots {
         self.held_slots.insert(window, id);
     }
 
-    /// Releases the window's slot on whichever workspace declares it.
     pub(super) fn release(&mut self, window: WindowId) {
         if let Some(id) = self.held_slot(window) {
             self.allocator.get_mut(id).window = None;

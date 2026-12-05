@@ -5,6 +5,7 @@ use std::time::Duration;
 use dome_core::test_harness::{TestEffects, TestOwner};
 use dome_core::{
     DomeUpdate, Logical, MonitorHandle, PixelRect, PublishedState, ReportedMonitor, WindowHandle,
+    WorkspaceEntry,
 };
 use futures::FutureExt;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -15,9 +16,10 @@ use crate::platform::macos::EventSender;
 use crate::platform::macos::appkit::SimulatedNativeServices;
 use crate::platform::macos::appkit::tests::{ShellCommand, ShellCommands, desktop_shell_channel};
 use crate::platform::macos::window_server::{
-    NativeState, NativeWindowServer, SimulatedWindowServer, WindowMetadata, WindowNotification,
-    WindowObservation,
+    AttributeOutcome, NativeState, NativeWindowServer, SimulatedWindowServer, WindowMetadata,
+    WindowNotification, WindowObservation,
 };
+use crate::platform::overlay_scene::{NativeRepresentation, OverlayScene};
 
 mod admission_rules;
 mod border_sampling;
@@ -38,7 +40,6 @@ mod workspace_coordination;
 
 const AREA: PixelRect<Logical> = PixelRect::new(0, 20, 1200, 780);
 
-/// The windows of a tiled layout. A fullscreen layout has none.
 fn tiled_windows(
     layout: &dome_core::MonitorLayout<Logical>,
 ) -> &[(WindowHandle, dome_core::WorkspaceEntry<Logical>)] {
@@ -48,7 +49,6 @@ fn tiled_windows(
     }
 }
 
-/// The fitted rectangle and limits of `window` when it covers a monitor in fullscreen.
 fn fullscreen_placement(
     state: &PublishedState<Logical>,
     window: WindowHandle,
@@ -80,6 +80,27 @@ pub(in crate::platform::macos) fn primary_monitor() -> ReportedMonitor<Logical> 
     }
 }
 
+fn displayed_entry(
+    scene: &OverlayScene<Logical>,
+    id: WindowHandle,
+) -> Option<&WorkspaceEntry<Logical>> {
+    let state = scene.logical().unwrap();
+    state
+        .monitors
+        .iter()
+        .flat_map(|monitor| tiled_windows(&monitor.layout))
+        .find_map(|(handle, entry)| (*handle == id).then_some(entry))
+}
+
+fn representation(
+    scene: &OverlayScene<Logical>,
+    id: WindowHandle,
+) -> Option<&NativeRepresentation<Logical>> {
+    scene
+        .native_appearance(&id)
+        .map(|appearance| &appearance.representation)
+}
+
 fn native_window_server(
     windows: &SimulatedWindowServer,
     services: SimulatedNativeServices,
@@ -101,16 +122,21 @@ fn observed_window(id: WindowHandle, rectangle: PixelRect<Logical>) -> WindowObs
             title: Some(format!("Document {}", id.get())),
             app_name: Some("Editor".into()),
             bundle_id: Some("test.editor".into()),
+            role: Some(dome_core::AttributeValue::Value("AXWindow".into())),
+            subrole: Some(dome_core::AttributeValue::Value("AXStandardWindow".into())),
+            position_settable: Some(true),
+            size_settable: Some(true),
+            main_settable: Some(true),
         },
         valid: true,
-        minimized: Some(false),
+        minimized: AttributeOutcome::Value(false),
         native_fullscreen: Some(false),
-        role: Some("AXWindow".into()),
-        subrole: Some("AXStandardWindow".into()),
-        is_root: true,
-        position_settable: true,
-        size_settable: true,
-        main_settable: true,
+        role: AttributeOutcome::Value("AXWindow".into()),
+        subrole: AttributeOutcome::Value("AXStandardWindow".into()),
+        is_root: Some(true),
+        position_settable: Some(true),
+        size_settable: Some(true),
+        main_settable: Some(true),
         rect: Some(rectangle),
         corner_radius: None,
     }
@@ -235,7 +261,7 @@ impl CompositorHarness {
         self.now
     }
 
-    /// Moves the harness time forward. Nothing runs until the next step, clock or notification.
+    /// Deadlines that pass are handled only at the next step, clock or notification.
     pub(in crate::platform::macos) fn advance(&mut self, duration: Duration) {
         self.now += duration;
     }
@@ -253,7 +279,6 @@ impl CompositorHarness {
             .unwrap();
     }
 
-    /// Steps Core once at the harness time, then clocks the compositor at the same time.
     pub(in crate::platform::macos) fn step(&mut self) -> DomeUpdate<Logical> {
         let update = self.core.step(self.now);
         self.latest = update.state.clone();

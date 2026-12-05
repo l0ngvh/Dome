@@ -24,6 +24,7 @@ use crate::core::allocator::Allocator;
 use crate::core::float::FloatWindows;
 use crate::core::fullscreen::FullscreenWindows;
 use crate::core::hub::HubAccess;
+use crate::core::matcher::WindowMode;
 use crate::core::node::{
     ContainerId, DisplayMode, Length, LimitObservation, Logical, PixelRect, WindowId, WorkspaceId,
 };
@@ -156,16 +157,14 @@ impl<U: crate::UnitKind> TilingStrategy<U> for PartitionTreeStrategy<U> {
         ws_id: WorkspaceId,
         now: Instant,
     ) -> Child {
-        // A tree container holds at least two children, so the container of a group of one
-        // window is freed and its window attached directly.
+        // A partition-tree container must hold at least two children.
         if let [Child::Window(window_id)] = *hub.containers.get(container_id).children() {
             hub.free_container(container_id);
             self.attach_tiling_window(hub, window_id, ws_id, None, now);
             return Child::Window(window_id);
         }
         // Reversed because a preorder walk yields parents first, and a container must
-        // exist before its parent links to it. The root's parent is a placeholder,
-        // overwritten by the attach below.
+        // exist before its parent links to it.
         for cid in hub.containers_preorder(container_id).into_iter().rev() {
             self.tiling_containers.insert(
                 cid,
@@ -184,12 +183,8 @@ impl<U: crate::UnitKind> TilingStrategy<U> for PartitionTreeStrategy<U> {
                 }
             }
         }
-        // Every container was rebuilt with the same default direction, so a nested
-        // subtree arrives with a container inside a same-direction container.
-        // Normalize the detached subtree before linking it into the destination tree.
-        // Starting from the subtree's root avoids traversing the destination through
-        // the root's temporary workspace parent.
         let order = hub.containers_preorder(container_id);
+        // A nested container must never share its parent's split direction.
         for id in order {
             let Some(direction) = self.tiling_containers.get(&id).unwrap().direction() else {
                 continue;
@@ -236,6 +231,52 @@ impl<U: crate::UnitKind> TilingStrategy<U> for PartitionTreeStrategy<U> {
         }
     }
 
+    fn change_window_mode(
+        &mut self,
+        hub: &mut HubAccess<U>,
+        window_id: WindowId,
+        target: WindowMode,
+        fallback_float_border_box: PixelRect<U>,
+        now: Instant,
+    ) {
+        let ws_id = hub
+            .windows
+            .get(window_id)
+            .workspace()
+            .expect("changing mode for an attached window");
+        let state = self.workspaces.get_mut(&ws_id).unwrap();
+        let source = if let Some(border_box) = state.float_windows.detach(window_id) {
+            DisplayMode::Float { border_box }
+        } else if state.fullscreen_windows.detach(window_id) {
+            DisplayMode::Fullscreen
+        } else {
+            let border_box = self.tile_border_box(ws_id, window_id);
+            self.detach_tiling_window_for_mode_change(hub, window_id, now);
+            DisplayMode::Float { border_box }
+        };
+
+        match target {
+            WindowMode::Tiling => self.attach_tiling_window(hub, window_id, ws_id, None, now),
+            WindowMode::Float => {
+                let border_box = match source {
+                    DisplayMode::Float { border_box } => border_box,
+                    DisplayMode::Tiling | DisplayMode::Fullscreen => fallback_float_border_box,
+                };
+                self.workspaces
+                    .get_mut(&ws_id)
+                    .unwrap()
+                    .float_windows
+                    .attach(window_id, border_box);
+            }
+            WindowMode::Fullscreen => self
+                .workspaces
+                .get_mut(&ws_id)
+                .unwrap()
+                .fullscreen_windows
+                .attach(window_id),
+        }
+    }
+
     fn detach_container(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -245,7 +286,8 @@ impl<U: crate::UnitKind> TilingStrategy<U> for PartitionTreeStrategy<U> {
     ) {
         let subtree = Child::Container(container_id);
         self.detach_child(hub, subtree, true, now);
-        // Ordered after the detach, which still reads the state being dropped.
+        // The tiling entries must still exist while `detach_child` runs, so remove them
+        // only after it returns.
         for node in hub.children_dfs(subtree) {
             match node {
                 Child::Window(wid) => {

@@ -13,15 +13,16 @@ use crate::core::{
 impl<U: crate::UnitKind> Hub<U> {
     /// Returns the in-memory layouts with each monitor that has a live workspace
     /// rewritten from the live state. A monitor with no live workspace keeps its
-    /// entries, so a file written on the laptop still carries the desktop's layout.
+    /// entries.
     pub(super) fn capture_live_layouts(&self) -> PreferredLayouts {
         let mut layouts = self.access.preferred_layouts.clone();
         let ws_ids: Vec<WorkspaceId> = self.access.workspaces.sorted_ids();
-        // Clearing first is what drops a workspace that no longer exists.
         let live_monitors: BTreeSet<String> = ws_ids
             .iter()
             .map(|&ws_id| self.access.origin_monitor_name(ws_id))
             .collect();
+        // A workspace that no longer exists has no live entry to replace its saved
+        // one.
         for monitor in &live_monitors {
             layouts.clear_monitor(monitor);
         }
@@ -59,11 +60,9 @@ impl PreferredLayouts {
     }
 }
 
-/// Regenerates the whole layout file from the in-memory layout as a Lua table
-/// literal. The leading annotation lets LuaLS check the file against
-/// dome.meta.lua.
 fn render_layout(layouts: &PreferredLayouts) -> String {
     let mut out = String::new();
+    // The Lua language server type-checks the saved file against this annotation.
     out.push_str("---@type dome.Layout\n");
     out.push_str("return {\n");
     for (monitor, entries) in layouts.monitors() {
@@ -77,9 +76,6 @@ fn render_layout(layouts: &PreferredLayouts) -> String {
     out
 }
 
-/// Emits `s` as a Lua short-string literal, escaping the characters that would
-/// otherwise break the literal or the file. Control characters use a decimal
-/// escape so an odd window title cannot produce invalid Lua.
 fn lua_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -126,8 +122,6 @@ fn matcher_inline(matcher: &WindowMatcher) -> String {
     }
 }
 
-/// `level` is the indent of the value's closing brace, so nested children sit
-/// one level deeper.
 fn emit_tree(node: &TreeLayoutNode, level: usize) -> String {
     match node {
         TreeLayoutNode::Leaf(matcher) => matcher_inline(matcher),
@@ -167,7 +161,7 @@ fn emit_matcher_list(matchers: &[WindowMatcher], level: usize) -> String {
 fn emit_pane(pane: &PaneConfig, level: usize) -> String {
     let array = emit_matcher_list(&pane.children, level);
     match pane.display {
-        PaneDisplay::Tiled => array,
+        PaneDisplay::Tiling => format!("{{ display = \"tiling\", children = {array} }}"),
         PaneDisplay::Tabbed => format!("{{ display = \"tabbed\", children = {array} }}"),
     }
 }
@@ -195,7 +189,6 @@ fn emit_column(column: &ColumnConfig, level: usize) -> String {
     }
 }
 
-/// The text `SizeConstraint::from_lua_value` reads back.
 fn emit_width(width: SizeConstraint) -> String {
     match width {
         SizeConstraint::Pixels(_) => width.describe(),
@@ -211,8 +204,7 @@ fn split_str(split: SplitMode) -> &'static str {
     }
 }
 
-/// `level` is the indent of the entry's own key, so its fields sit one level
-/// deeper.
+/// `level` is the indent depth of the entry's key line, counted in indent steps.
 fn emit_workspace(out: &mut String, name: &str, ws: &PreferredWorkspace, level: usize) {
     let element = indent(level);
     let field = indent(level + 1);

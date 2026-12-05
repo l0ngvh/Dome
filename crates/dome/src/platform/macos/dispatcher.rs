@@ -14,7 +14,7 @@ impl Dispatcher {
         }
     }
 
-    /// Dropping the receiver does not cancel work.
+    /// Dropping the receiver does not cancel the work.
     pub(super) fn dispatch<Output: Send + 'static>(
         &self,
         work: impl FnOnce() -> Output + Send + 'static,

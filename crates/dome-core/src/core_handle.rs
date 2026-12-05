@@ -3,8 +3,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::Keystroke;
 use crate::dome::Operation;
 use crate::{
-    Child, ContainerId, LimitObservation, MonitorHandle, Physical, PixelRect, ReportedMonitor,
-    UnitKind, WindowHandle, WindowMetadata,
+    Child, ContainerId, InitialWindowObservation, LimitObservation, MonitorHandle, Physical,
+    PixelRect, ReportedMonitor, UnitKind, WindowAttributes, WindowHandle, WindowSnapshot,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,8 @@ pub struct CoreHandle<U: UnitKind> {
 }
 
 impl<U: UnitKind> CoreHandle<U> {
-    /// Stops after operations already queued ahead of this request.
+    /// Asks Core to stop once Core has processed the operations queued ahead of
+    /// this request.
     pub fn request_stop(&self) {
         self.send(Operation::Stop);
     }
@@ -50,21 +51,44 @@ impl<U: UnitKind> CoreHandle<U> {
         self.send(Operation::Reload);
     }
 
-    /// The `borderless` flag is applied only after admission. Existing
-    /// handles are ignored.
+    pub fn track_window(&self, window: WindowHandle, initial: InitialWindowObservation<U>) {
+        self.send(Operation::TrackWindow { window, initial });
+    }
+
+    pub fn complete_window_attributes(&self, window: WindowHandle, attributes: WindowAttributes) {
+        self.send(Operation::CompleteWindowAttributes { window, attributes });
+    }
+
+    /// Asks Core to admit a newly seen window. Core ignores a handle it
+    /// already tracks.
     pub fn insert_window(
         &self,
         window: WindowHandle,
-        metadata: Box<dyn WindowMetadata>,
+        snapshot: WindowSnapshot<U>,
         rectangle: PixelRect<U>,
-        borderless: bool,
     ) {
         self.send(Operation::InsertWindow {
             window,
-            metadata,
+            snapshot,
             rectangle,
-            borderless,
         });
+    }
+
+    pub fn set_window_role(
+        &self,
+        window: WindowHandle,
+        role: crate::AttributeValue<String>,
+        subrole: crate::AttributeValue<String>,
+    ) {
+        self.send(Operation::SetWindowRole {
+            window,
+            role,
+            subrole,
+        });
+    }
+
+    pub fn set_window_fullscreen_observation(&self, window: WindowHandle, value: bool) {
+        self.send(Operation::SetWindowFullscreenObservation { window, value });
     }
 
     pub fn window_destroyed(&self, window: WindowHandle) {
@@ -95,8 +119,6 @@ impl<U: UnitKind> CoreHandle<U> {
         });
     }
 
-    /// When `was_minimized` is true, logical membership is restored before
-    /// fullscreen entry.
     pub fn set_fullscreen(&self, window: WindowHandle, was_minimized: bool) {
         self.send(Operation::SetFullscreen {
             window,
@@ -177,8 +199,6 @@ impl<U: UnitKind> CoreHandle<U> {
         }
     }
 
-    /// Enqueues the action for Core-local execution and returns a future that
-    /// resolves when Core completes the operation or when delivery fails.
     /// Dropping the future does not retract queued work.
     pub fn handle_action_with_completion(
         &self,
@@ -210,8 +230,6 @@ impl<U: UnitKind> CoreHandle<U> {
         }
     }
 
-    /// Enqueues a layout save and returns a future that resolves on completion
-    /// or delivery failure.
     pub fn save_layout(
         &self,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static {
@@ -238,8 +256,6 @@ impl<U: UnitKind> CoreHandle<U> {
         }
     }
 
-    /// Enqueues a layout application and returns a future that resolves on
-    /// completion or delivery failure.
     pub fn apply_layout(
         &self,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static {
@@ -285,8 +301,7 @@ impl<U: UnitKind> CoreHandle<U> {
 }
 
 impl CoreHandle<Physical> {
-    /// Windows-specific compound movement combining restoration, borderless
-    /// classification and constraints in one operation.
+    /// A `None` observation leaves the matching window state unchanged.
     pub fn window_moved(
         &self,
         window: WindowHandle,

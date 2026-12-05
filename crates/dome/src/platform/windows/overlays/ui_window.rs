@@ -46,7 +46,7 @@ pub(super) struct WindowAttributes {
 pub(super) struct WindowState {
     pub(super) input: RefCell<Option<WindowInput>>,
     pub(super) dpi_changes: Option<EventSender<DisplayEvent>>,
-    /// Retains the attached visual independently of the renderer until replaced or dropped.
+    /// Holding the target keeps the content visual attached after the renderer is dropped.
     content_target: RefCell<Option<IDCompositionTarget>>,
 }
 

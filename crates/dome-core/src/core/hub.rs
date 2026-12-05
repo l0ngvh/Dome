@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use futures::future::LocalBoxFuture;
@@ -6,11 +6,13 @@ use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use super::allocator::{Allocator, NodeId};
-use super::matcher::WindowMode;
+use super::matcher::{WindowMatcher, WindowMode};
 use super::monitor::{MonitorArena, ReportedMonitor};
 use super::node::{
-    Container, ContainerId, DisplayMode, FractionalLength, Length, LimitObservation, MonitorId,
-    PixelRect, Window, WindowId, WindowMetadata, WorkspaceId,
+    AttributeValue, Container, ContainerId, DisplayMode, FractionalLength,
+    InitialWindowObservation, LayoutMembership, Length, LimitObservation, MonitorId, PixelRect,
+    Window, WindowAttributes, WindowHookFields, WindowId, WindowMetadataState, WindowSnapshot,
+    WorkspaceId,
 };
 use super::partition_tree::Child;
 use super::preferred_layout::{PreferredLayouts, PreferredWorkspace};
@@ -33,24 +35,134 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::fixtures;
 
+pub(crate) struct PendingHook {
+    /// The future is built while the Hub is borrowed and must run after that
+    /// borrow ends.
+    future: LocalBoxFuture<'static, ()>,
+}
+
+impl PendingHook {
+    pub(crate) fn into_future(self) -> LocalBoxFuture<'static, ()> {
+        self.future
+    }
+}
+
 pub(crate) struct Hub<U: crate::UnitKind> {
     pub(super) access: HubAccess<U>,
     pub(super) strategies: StrategySet<U>,
-    /// Each minimized window with the display mode it returns in.
-    pub(super) minimized_windows: Vec<(WindowId, DisplayMode<U>)>,
     lua: LuaRuntime,
     config: Config,
     keymaps: Box<dyn KeymapEffects>,
     commands: Vec<crate::CompositorCommand>,
     focus_authority: FocusAuthority,
+    /// An unmanaged or still-detecting window that Dome selected. It holds no layout
+    /// slot, so it overrides the selection of the current workspace until another
+    /// selection replaces it.
+    pub(super) unmanaged_selection: Option<WindowId>,
+    detected_default_matchers: Rc<Vec<WindowMatcher>>,
+    pending_hooks: Vec<PendingHook>,
+    /// A handle given to a hook must not keep the Hub alive.
+    owner: Weak<RefCell<Hub<U>>>,
 }
 
 impl<U: crate::UnitKind> Hub<U> {
     #[tracing::instrument(skip_all, fields(window_handle = %handle))]
+    pub(crate) fn track_window(
+        &mut self,
+        handle: crate::WindowHandle,
+        initial: InitialWindowObservation<U>,
+    ) -> WindowId {
+        if let Some(window_id) = self.window_id(handle) {
+            return window_id;
+        }
+        let window_id = self.access.windows.allocate(Window::new(
+            handle,
+            LayoutMembership::Unmanaged,
+            WindowMetadataState::Pending(initial.metadata),
+            false,
+            SizeLimits::default(),
+            initial.first_sight_border_box,
+        ));
+        tracing::info!(window_handle = %handle, %window_id, operation = "track_window", "Core window lifetime tracked");
+        window_id
+    }
+
+    pub(crate) fn complete_window_attributes(
+        &mut self,
+        handle: crate::WindowHandle,
+        attributes: WindowAttributes,
+        now: Instant,
+    ) {
+        let Some(window_id) = self.window_id(handle) else {
+            return;
+        };
+        if !matches!(
+            self.access.windows.get(window_id).metadata,
+            WindowMetadataState::Pending(_)
+        ) {
+            return;
+        }
+        let WindowAttributes {
+            metadata,
+            is_fullscreen,
+            is_root,
+            elevated,
+            native_fullscreen,
+        } = attributes;
+        let pending = match std::mem::replace(
+            &mut self.access.windows.get_mut(window_id).metadata,
+            WindowMetadataState::Detected(metadata),
+        ) {
+            WindowMetadataState::Pending(pending) => pending,
+            WindowMetadataState::Detected(_) => unreachable!(),
+        };
+        let window = self.access.windows.get_mut(window_id);
+        if let Some(title) = pending.title {
+            window
+                .metadata_mut()
+                .expect("completion installed metadata")
+                .set_title(title);
+        }
+        let pending_role = pending.macos_role;
+        let pending_subrole = pending.macos_subrole;
+        if pending_role.is_some() || pending_subrole.is_some() {
+            let fields = window.require_metadata().hook_fields();
+            let (current_role, current_subrole) = match fields.platform {
+                Some(super::node::WindowHookPlatformFields::Macos { role, subrole, .. }) => {
+                    (role, subrole)
+                }
+                _ => (AttributeValue::Absent, AttributeValue::Absent),
+            };
+            window
+                .metadata_mut()
+                .expect("completion installed metadata")
+                .set_macos_role(
+                    pending_role.unwrap_or(current_role),
+                    pending_subrole.unwrap_or(current_subrole),
+                );
+        }
+        window.is_fullscreen = is_fullscreen;
+        let fields = window.require_metadata().hook_fields();
+        let limits = window.limits;
+        self.start_window_detection(
+            window_id,
+            WindowDetection {
+                fields,
+                is_fullscreen,
+                limits,
+                is_root,
+                elevated,
+                native_fullscreen,
+            },
+            now,
+        );
+    }
+
+    #[tracing::instrument(skip_all, fields(window_handle = %handle))]
     pub(crate) fn insert_window(
         &mut self,
         handle: crate::WindowHandle,
-        metadata: Box<dyn WindowMetadata>,
+        snapshot: WindowSnapshot<U>,
         rect: PixelRect<U>,
         now: Instant,
     ) -> bool {
@@ -58,36 +170,44 @@ impl<U: crate::UnitKind> Hub<U> {
             tracing::debug!(window_handle = %handle, %window_id, operation = "insert_window", reason = "already_managed", "Core admission ignored");
             return false;
         }
-        if let Some(r) = self
-            .access
-            .tiling
-            .ignore
-            .iter()
-            .find(|r| metadata.matches_window_matcher(r))
-        {
-            tracing::debug!(window_handle = %handle, operation = "insert_window", reason = "ignore_rule", rule = ?r, "Core admission rejected");
-            return false;
-        }
-        let slot = self.access.slots.find_free_slot(&*metadata);
-        let target_workspace = slot
-            .map(|id| self.access.slots.get(id).workspace)
-            .unwrap_or_else(|| self.current_workspace());
-        let window_id =
-            self.access
-                .windows
-                .allocate(Window::new(handle, target_workspace, metadata));
-        self.attach_window_to_layout(window_id, target_workspace, rect, slot, now);
-        tracing::info!(window_handle = %handle, %window_id, workspace = %target_workspace, operation = "insert_window", "Core window admitted");
-        tracing::debug!(window_handle = %handle, %window_id, ?rect, ?slot, "Core admission geometry and layout slot");
+        let hook_fields = snapshot.metadata.hook_fields();
+        let is_fullscreen = snapshot.is_fullscreen;
+        let limits = snapshot.limits;
+        let window_id = self.access.windows.allocate(Window::new(
+            handle,
+            LayoutMembership::Unmanaged,
+            WindowMetadataState::Detected(snapshot.metadata),
+            is_fullscreen,
+            limits,
+            Some(rect),
+        ));
+        tracing::info!(window_handle = %handle, %window_id, operation = "insert_window", "Core window detection allocated");
 
+        self.start_window_detection(
+            window_id,
+            WindowDetection {
+                fields: hook_fields,
+                is_fullscreen,
+                limits,
+                is_root: None,
+                elevated: None,
+                native_fullscreen: None,
+            },
+            now,
+        );
         true
+    }
+
+    /// The returned hooks have not started yet.
+    pub(crate) fn take_pending_hooks(&mut self) -> Vec<PendingHook> {
+        std::mem::take(&mut self.pending_hooks)
     }
 
     pub(crate) fn window_id(&self, handle: crate::WindowHandle) -> Option<WindowId> {
         self.access.windows.find(|window| window.handle == handle)
     }
 
-    /// `primary` must identify a monitor in the snapshot.
+    /// `primary` must identify a monitor in `monitors`.
     pub(crate) async fn new(
         lua: LuaRuntime,
         config: Config,
@@ -98,6 +218,7 @@ impl<U: crate::UnitKind> Hub<U> {
     ) -> anyhow::Result<Rc<RefCell<Self>>> {
         let tiling = config.tiling.clone();
         let strategies = StrategySet::new(&tiling);
+        let detected_default_matchers = Rc::new(Config::bundled_detected_unmanage());
 
         let mut focus_authority = FocusAuthority::new();
         let mut hub = Self {
@@ -115,12 +236,15 @@ impl<U: crate::UnitKind> Hub<U> {
                 focus_adoption_until: None,
             },
             strategies,
-            minimized_windows: Vec::new(),
             lua,
             config,
             keymaps,
             commands: Vec::new(),
             focus_authority,
+            unmanaged_selection: None,
+            detected_default_matchers,
+            pending_hooks: Vec::new(),
+            owner: Weak::new(),
         };
 
         hub.initialize_monitors(monitors, primary).await?;
@@ -131,6 +255,7 @@ impl<U: crate::UnitKind> Hub<U> {
             if let Err(error) = hub.lua.bind_actions(target) {
                 construction_error = Some(error);
             }
+            hub.owner = weak.clone();
             RefCell::new(hub)
         });
         if let Some(error) = construction_error {
@@ -168,7 +293,7 @@ impl<U: crate::UnitKind> Hub<U> {
         )
     }
 
-    /// Starts reading a file through the platform, off Core's thread.
+    /// The read runs off Core's thread.
     pub(crate) fn read_file(
         &self,
         path: String,
@@ -176,11 +301,6 @@ impl<U: crate::UnitKind> Hub<U> {
         (self.lua.platform_operations().read_file)(path)
     }
 
-    /// Installs a reloaded configuration whose reserved areas were evaluated
-    /// for the current monitors, and returns the runtime and configuration it
-    /// replaces, which the caller drops after its Hub borrow ends. Returns
-    /// `None` without changing anything when the monitors changed during the
-    /// evaluation.
     pub(crate) fn install_configuration(
         &mut self,
         runtime: LuaRuntime,
@@ -212,7 +332,7 @@ impl<U: crate::UnitKind> Hub<U> {
 
     #[tracing::instrument(skip(self))]
     pub(crate) fn handle_action(&mut self, action: &Action, now: Instant) -> anyhow::Result<()> {
-        tracing::debug!(?action, workspace = %self.current_workspace(), window_handle = ?self.focused_window(self.current_workspace()).map(|id| self.window_handle(id)), operation = "handle_action", "Core action dispatched");
+        tracing::debug!(?action, workspace = %self.current_workspace(), window_handle = ?self.selected_window().map(|id| self.window_handle(id)), operation = "handle_action", "Core action dispatched");
         match action {
             Action::Focus { target } => {
                 self.handle_tiling_action(target, now);
@@ -255,18 +375,15 @@ impl<U: crate::UnitKind> Hub<U> {
         (self.lua.platform_operations().launch_completion)(command, &self.config.env)
     }
 
-    pub(crate) fn window_destroyed(&mut self, id: crate::WindowHandle, now: Instant) {
-        let Some(id) = self.window_id(id) else {
-            tracing::debug!(window_handle = %id, operation = "window_destroyed", reason = "unknown_window", "Core observation ignored");
+    /// A suspended hook keeps its frozen reads of the window, but its later mode
+    /// calls fail because the window's private identity no longer exists.
+    pub(crate) fn retire_window(&mut self, handle: crate::WindowHandle, now: Instant) {
+        let Some(id) = self.window_id(handle) else {
             return;
         };
         self.delete_window(id, now);
     }
 
-    /// Handles an operating-system focus report. A report for a window the
-    /// operating system also restored first restores it. When the report is
-    /// then adopted, the restoration is part of that adoption and leaves the
-    /// guard as it was. During the guard it is an ordinary restoration.
     pub(crate) fn window_focused(
         &mut self,
         id: crate::WindowHandle,
@@ -284,8 +401,9 @@ impl<U: crate::UnitKind> Hub<U> {
             }
         }
         let _span = tracing::debug_span!("focus_adoption", window_handle = %id,
-            logical_selection = ?self.focused_window(self.current_workspace()).map(|window| self.window_handle(window)),
-            native_focus = %id, deadline = ?self.access.focus_adoption_until).entered();
+            logical_selection = ?self.selected_window().map(|window| self.window_handle(window)),
+            native_focus = %id, deadline = ?self.access.focus_adoption_until)
+        .entered();
         let Some(window_id) = self.window_id(id) else {
             tracing::debug!(window_handle = %id, operation = "window_focused", reason = "unknown_window", "Core focus observation ignored");
             return;
@@ -312,13 +430,17 @@ impl<U: crate::UnitKind> Hub<U> {
             self.access.focus_adoption_until = None;
         }
         tracing::debug!(window_handle = %id, %window_id, operation = "window_focused", reason = "no_active_adoption_guard", "Core native focus adopted");
-        let workspace = self
-            .access
-            .windows
-            .get(window_id)
-            .workspace()
-            .expect("non-minimized window has a workspace");
-        self.adopt_focus_child(workspace, Child::Window(window_id));
+        match self.access.windows.get(window_id).membership {
+            LayoutMembership::Attached { workspace } => {
+                self.unmanaged_selection = None;
+                self.adopt_focus_child(workspace, Child::Window(window_id));
+            }
+            LayoutMembership::Unmanaged => {
+                self.clear_urgency(window_id);
+                self.unmanaged_selection = Some(window_id);
+            }
+            LayoutMembership::Minimized { .. } => unreachable!("minimized reports return above"),
+        }
     }
 
     pub(crate) fn window_minimized(&mut self, id: crate::WindowHandle, now: Instant) {
@@ -348,7 +470,6 @@ impl<U: crate::UnitKind> Hub<U> {
         }
     }
 
-    /// Hands the configured log level and login item setting to the platform.
     pub(crate) fn apply_platform_settings(&self) {
         (self.lua.platform_operations().set_log_level)(self.config.log_level);
         (self.lua.platform_operations().sync_login_item)(self.config.start_at_login);
@@ -400,7 +521,7 @@ impl<U: crate::UnitKind> Hub<U> {
         };
         tracing::debug!(%container_id, ?child, operation = "focus_tab", "Core tab focus dispatched");
         let ws_id = container.workspace;
-        self.strategies.for_workspace_mut(ws_id).handle_action(
+        let accepted = self.strategies.for_workspace_mut(ws_id).handle_action(
             &mut self.access,
             ws_id,
             StrategyAction::TabClicked {
@@ -409,6 +530,9 @@ impl<U: crate::UnitKind> Hub<U> {
             },
             now,
         );
+        if accepted {
+            self.unmanaged_selection = None;
+        }
         self.reveal_selection(ws_id);
     }
 
@@ -416,51 +540,128 @@ impl<U: crate::UnitKind> Hub<U> {
         self.window_id(handle).is_some()
     }
 
-    pub(crate) fn set_window_title(&mut self, handle: crate::WindowHandle, title: String) -> bool {
+    pub(crate) fn set_window_title(
+        &mut self,
+        handle: crate::WindowHandle,
+        title: String,
+        now: Instant,
+    ) -> bool {
         let Some(window_id) = self.window_id(handle) else {
             return false;
         };
-        if self.is_minimized(window_id) {
-            return false;
-        }
         let window = self.access.windows.get_mut(window_id);
-        if window.metadata.title() == Some(&title) {
-            return false;
-        }
+        let changed_after_detection = match &mut window.metadata {
+            WindowMetadataState::Pending(metadata) => {
+                if metadata.title.as_deref() == Some(&title) {
+                    return false;
+                }
+                metadata.title = Some(title);
+                false
+            }
+            WindowMetadataState::Detected(metadata) => {
+                if metadata.title() == Some(&title) {
+                    return false;
+                }
+                metadata.set_title(title);
+                true
+            }
+        };
         tracing::trace!(window_handle = %window.handle, %window_id, operation = "set_window_title", "Core window title changed");
-        window.metadata.set_title(title);
+        if changed_after_detection {
+            self.enqueue_changed_hook(window_id, now);
+        }
         true
     }
 
-    #[tracing::instrument(skip(self, handle), fields(window_handle = %handle))]
+    #[tracing::instrument(skip(self, handle, now), fields(window_handle = %handle))]
     pub(crate) fn set_window_constraint(
         &mut self,
         handle: crate::WindowHandle,
         observed: LimitObservation<U>,
+        now: Instant,
     ) {
         let Some(window_id) = self.window_id(handle) else {
             tracing::trace!(window_handle = %handle, ?observed, operation = "set_window_constraint", reason = "unknown_window", "Core observation ignored");
             return;
         };
-        if self.is_minimized(window_id) {
-            tracing::trace!(window_handle = %handle, %window_id, ?observed, operation = "set_window_constraint", reason = "minimized", "Core observation ignored");
-            return;
+        let prior = self.access.windows.get(window_id).limits;
+        let window = self.access.windows.get(window_id);
+        match window.workspace().filter(|_| window.is_managed()) {
+            Some(ws_id) => self
+                .strategies
+                .for_workspace_mut(ws_id)
+                .update_window_size_limits(&mut self.access, window_id, observed),
+            None => self
+                .access
+                .windows
+                .get_mut(window_id)
+                .limits
+                .apply_observation(observed),
         }
-        let ws_id = self
-            .access
-            .windows
-            .get(window_id)
-            .workspace()
-            .expect("non-minimized window has a workspace");
-        self.strategies
-            .for_workspace_mut(ws_id)
-            .update_window_size_limits(&mut self.access, window_id, observed);
-        tracing::trace!(window_handle = %self.window_handle(window_id), %window_id, ?observed, limits = ?self.access.windows.get(window_id).limits, operation = "set_window_constraint", "Core window constraints applied");
+        let current = self.access.windows.get(window_id).limits;
+        tracing::trace!(window_handle = %self.window_handle(window_id), %window_id, ?observed, limits = ?current, operation = "set_window_constraint", "Core window constraints applied");
+        if prior != current
+            && matches!(
+                self.access.windows.get(window_id).metadata,
+                WindowMetadataState::Detected(_)
+            )
+        {
+            self.enqueue_changed_hook(window_id, now);
+        }
     }
 
-    /// Resets every workspace from `preferred_layouts`, including a workspace that no
-    /// entry names. A workspace that an entry names but that does not exist yet is
-    /// created from that entry.
+    pub(crate) fn set_window_role(
+        &mut self,
+        handle: crate::WindowHandle,
+        role: AttributeValue<String>,
+        subrole: AttributeValue<String>,
+        now: Instant,
+    ) {
+        let Some(window_id) = self.window_id(handle) else {
+            tracing::trace!(window_handle = %handle, ?role, ?subrole, operation = "set_window_role", reason = "unknown_window", "Core observation ignored");
+            return;
+        };
+        let window = self.access.windows.get_mut(window_id);
+        let (changed, changed_after_detection) = match &mut window.metadata {
+            WindowMetadataState::Pending(metadata) => {
+                let role_changed = metadata.macos_role.as_ref() != Some(&role);
+                let subrole_changed = metadata.macos_subrole.as_ref() != Some(&subrole);
+                metadata.macos_role = Some(role);
+                metadata.macos_subrole = Some(subrole);
+                let changed = role_changed || subrole_changed;
+                (changed, false)
+            }
+            WindowMetadataState::Detected(metadata) => {
+                let changed = metadata.set_macos_role(role, subrole);
+                (changed, true)
+            }
+        };
+        if changed {
+            tracing::debug!(window_handle = %handle, %window_id, operation = "set_window_role", "Core window role or subrole changed");
+            if changed_after_detection {
+                self.enqueue_changed_hook(window_id, now);
+            }
+        }
+    }
+
+    /// A change of this flag queues no changed hook, because Dome's own
+    /// placements also change the flag.
+    pub(crate) fn set_window_fullscreen_observation(
+        &mut self,
+        handle: crate::WindowHandle,
+        value: bool,
+    ) {
+        let Some(window_id) = self.window_id(handle) else {
+            tracing::trace!(window_handle = %handle, is_fullscreen = value, operation = "set_window_fullscreen_observation", reason = "unknown_window", "Core observation ignored");
+            return;
+        };
+        let window = self.access.windows.get_mut(window_id);
+        if window.is_fullscreen != value {
+            tracing::debug!(window_handle = %handle, %window_id, prior = window.is_fullscreen, observed = value, operation = "set_window_fullscreen_observation", "Core window fullscreen observation changed");
+            window.is_fullscreen = value;
+        }
+    }
+
     #[tracing::instrument(skip(self, preferred_layouts, now))]
     pub(crate) fn apply_preferred_layouts(
         &mut self,
@@ -488,6 +689,7 @@ impl<U: crate::UnitKind> Hub<U> {
             self.rebuild_workspace(workspace_id, windows, now);
         }
         self.create_named_workspaces();
+        self.unmanaged_selection = None;
     }
 
     pub(crate) fn config_path(&self) -> String {
@@ -498,8 +700,6 @@ impl<U: crate::UnitKind> Hub<U> {
         self.lua.layout_path().to_owned()
     }
 
-    /// Lets the workspace's strategy bring its selection into view, such as by
-    /// scrolling to it, activating its tab or raising it as a float.
     pub(super) fn reveal_selection(&mut self, workspace: WorkspaceId) {
         if let Some(child) = self.access.focus_state().workspace(workspace).selected() {
             self.strategies.for_workspace_mut(workspace).reveal_focus(
@@ -514,8 +714,8 @@ impl<U: crate::UnitKind> Hub<U> {
         self.access.focus.register_workspace(workspace);
     }
 
-    /// Sets the focused monitor while the initial topology is built, before
-    /// any workspace exists to protect or reveal.
+    /// Use only while the initial topology is built, because no workspace exists
+    /// yet to protect or reveal.
     pub(super) fn initialize_focused_monitor(&mut self, monitor: MonitorId) {
         self.focus_authority.set_focused_monitor(
             &mut self.access,
@@ -549,15 +749,10 @@ impl<U: crate::UnitKind> Hub<U> {
         self.reveal_selection(workspace);
     }
 
-    /// A focus request that names or resolves a workspace or monitor protects
-    /// the resulting selection, even when it was already selected.
     pub(super) fn protect_focus_request(&mut self, now: Instant) {
         self.access.protect_active_selection(now);
     }
 
-    /// Selects the target a display-mode transition defines. Only a change of
-    /// the active selection is protected, because the transition is not a
-    /// focus request.
     pub(super) fn promote_mode_transition_target(
         &mut self,
         workspace: WorkspaceId,
@@ -566,6 +761,8 @@ impl<U: crate::UnitKind> Hub<U> {
     ) {
         let before = self.access.focus.workspace(workspace).selected();
         self.access.focus.workspace_mut(workspace).select(child);
+        // A display-mode transition is not a focus request, so reselecting the
+        // same child does not start the focus-adoption guard.
         if before != Some(child) {
             self.access.protect_if_active(workspace, now);
         }
@@ -595,7 +792,8 @@ impl<U: crate::UnitKind> Hub<U> {
         self.access.windows.get(id).handle
     }
 
-    /// Geometry changes invalidate learned limits, including those of minimized windows.
+    /// A geometry change makes the learned limits of every window invalid,
+    /// minimized windows included.
     pub(super) fn clear_learned_limits(&mut self) {
         for id in self.access.windows.sorted_ids() {
             let window = self.access.windows.get_mut(id);
@@ -604,11 +802,10 @@ impl<U: crate::UnitKind> Hub<U> {
     }
 
     pub(super) fn workspace_has_windows(&self, ws_id: WorkspaceId) -> bool {
-        self.access
-            .windows
-            .sorted_ids()
-            .into_iter()
-            .any(|id| self.access.windows.get(id).workspace() == Some(ws_id))
+        self.access.windows.sorted_ids().into_iter().any(|id| {
+            let w = self.access.windows.get(id);
+            w.is_managed() && w.workspace() == Some(ws_id)
+        })
     }
 
     pub(super) fn attach_window_to_layout(
@@ -622,19 +819,19 @@ impl<U: crate::UnitKind> Hub<U> {
         let mode = slot
             .map(|id| self.access.slots.get(id).mode)
             .unwrap_or(WindowMode::Tiling);
-        let (mode, tiling_slot) = match mode {
+        let (display_mode, tiling_slot) = match mode {
             WindowMode::Tiling => (DisplayMode::Tiling, slot),
             WindowMode::Float => (DisplayMode::Float { border_box: rect }, None),
             WindowMode::Fullscreen => (DisplayMode::Fullscreen, None),
         };
-        tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace_id, ?mode, ?rect, ?tiling_slot, operation = "attach_window", "Core window attached to layout");
+        tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace_id, ?display_mode, ?rect, ?tiling_slot, operation = "attach_window", "Core window attached to layout");
         self.strategies
             .for_workspace_mut(workspace_id)
             .attach_window(
                 &mut self.access,
                 window_id,
                 workspace_id,
-                mode,
+                display_mode,
                 tiling_slot,
                 now,
             );
@@ -643,6 +840,7 @@ impl<U: crate::UnitKind> Hub<U> {
             self.access.slots.hold(id, window_id);
         }
         self.reveal_selection(workspace_id);
+        self.keep_selection_on_attached(window_id);
     }
 
     pub(super) fn window_display_mode(
@@ -653,6 +851,408 @@ impl<U: crate::UnitKind> Hub<U> {
         self.strategies
             .for_workspace(ws_id)
             .window_display_mode(ws_id, wid)
+    }
+    fn start_window_detection(
+        &mut self,
+        window_id: WindowId,
+        detection: WindowDetection<U>,
+        now: Instant,
+    ) {
+        let WindowDetection {
+            fields,
+            is_fullscreen,
+            limits,
+            is_root,
+            elevated,
+            native_fullscreen,
+        } = detection;
+        let slot = self.access.slots.find_free_slot(
+            self.access
+                .windows
+                .get(window_id)
+                .metadata()
+                .expect("detected window has metadata"),
+        );
+        if let Some(slot) = slot {
+            let workspace = self.access.slots.get(slot).workspace;
+            let mode = self.access.slots.get(slot).mode;
+            let rect = self.recovery_geometry(window_id, workspace);
+            if self.access.windows.get(window_id).is_minimized() {
+                let display_mode = window_mode_to_display_mode(mode, rect);
+                let window = self.access.windows.get_mut(window_id);
+                window.membership = LayoutMembership::Minimized {
+                    resume: Some(display_mode),
+                };
+                self.access.slots.hold(slot, window_id);
+            } else {
+                self.attach_window_to_layout(window_id, workspace, rect, Some(slot), now);
+            }
+        }
+
+        let (snapshot_mode, snapshot_workspace) = self.hook_mode_and_workspace(window_id);
+        let bundled_match = {
+            let metadata = self
+                .access
+                .windows
+                .get(window_id)
+                .metadata()
+                .expect("detected window has metadata");
+            self.detected_default_matchers
+                .iter()
+                .any(|matcher| metadata.matches_window_matcher(matcher))
+        };
+        let unmanage = crate::config::lua::hooks::should_detected_default_unmanage(
+            &fields,
+            is_fullscreen,
+            is_root,
+            elevated,
+            native_fullscreen,
+            bundled_match,
+        );
+        let default_result = if unmanage {
+            self.set_window_mode(window_id, HookWindowMode::Unmanaged, now)
+        } else if slot.is_none() {
+            let mode = if is_fullscreen {
+                HookWindowMode::Fullscreen
+            } else {
+                HookWindowMode::Tiling
+            };
+            self.set_window_mode(window_id, mode, now)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = default_result {
+            tracing::warn!(%window_id, %error, operation = "detected_default", "Detected default failed; configured hook skipped");
+            return;
+        }
+
+        if self.lua.on_window_detected().is_some() {
+            let active = Rc::new(Cell::new(true));
+            let snapshot = crate::config::lua::hooks::HookWindowSnapshot {
+                fields,
+                mode: snapshot_mode,
+                workspace: snapshot_workspace,
+                is_fullscreen,
+                limits: hook_limit_values(limits),
+            };
+            let future = self.build_detected_user_hook(window_id, snapshot, active.clone());
+            self.pending_hooks.push(PendingHook { future });
+        }
+    }
+
+    fn set_window_mode(
+        &mut self,
+        window_id: WindowId,
+        mode: HookWindowMode,
+        now: Instant,
+    ) -> mlua::Result<()> {
+        if !self.access.windows.contains(window_id) {
+            return Err(mlua::Error::runtime("window no longer exists"));
+        }
+        let handle = self.access.windows.get(window_id).handle;
+        let Some(requested) = mode.managed() else {
+            self.unmanage_window(window_id, now);
+            return Ok(());
+        };
+
+        let membership = self.access.windows.get(window_id).membership;
+        match membership {
+            LayoutMembership::Minimized { resume } => {
+                if resume.is_some_and(|mode| display_mode_matches_window_mode(mode, requested)) {
+                    return Ok(());
+                }
+                let workspace = self.current_workspace();
+                let recovery_geometry = self.recovery_geometry(window_id, workspace);
+                self.access.windows.get_mut(window_id).membership = LayoutMembership::Minimized {
+                    resume: Some(window_mode_to_display_mode(requested, recovery_geometry)),
+                };
+                tracing::debug!(window_handle = %handle, %window_id, ?requested, operation = "set_window_mode", result = "resume_updated", "Minimized window mode updated");
+            }
+            LayoutMembership::Unmanaged => {
+                let workspace = self.current_workspace();
+                self.attach_with_mode(window_id, workspace, requested, now);
+                tracing::info!(window_handle = %handle, %window_id, workspace = %workspace, ?requested, operation = "set_window_mode", result = "attached", "Window mode applied");
+            }
+            LayoutMembership::Attached { workspace } => {
+                let current = self.window_display_mode(window_id, workspace);
+                let requested_display = match requested {
+                    WindowMode::Tiling => crate::publication::DisplayMode::Tiling,
+                    WindowMode::Float => crate::publication::DisplayMode::Float,
+                    WindowMode::Fullscreen => crate::publication::DisplayMode::Fullscreen,
+                };
+                if current == requested_display {
+                    return Ok(());
+                }
+                let fallback_float_border_box = self.recovery_geometry(window_id, workspace);
+                self.strategies
+                    .for_workspace_mut(workspace)
+                    .change_window_mode(
+                        &mut self.access,
+                        window_id,
+                        requested,
+                        fallback_float_border_box,
+                        now,
+                    );
+                self.reveal_selection(workspace);
+                tracing::info!(window_handle = %handle, %window_id, workspace = %workspace, ?requested, operation = "set_window_mode", result = "replaced", "Window mode applied");
+            }
+        }
+        Ok(())
+    }
+
+    fn unmanage_window(&mut self, window_id: WindowId, now: Instant) {
+        let window = self.access.windows.get(window_id);
+        let handle = window.handle;
+        match window.membership {
+            LayoutMembership::Unmanaged | LayoutMembership::Minimized { resume: None } => {
+                tracing::debug!(window_handle = %handle, %window_id, operation = "unmanage_window", reason = "already_unmanaged", "Unmanage request ignored");
+            }
+            LayoutMembership::Attached { .. } | LayoutMembership::Minimized { resume: Some(_) } => {
+                let was_selected = self.selected_window() == Some(window_id);
+                let guard = self.access.focus_adoption_until;
+                if self.access.windows.get(window_id).is_minimized() {
+                    self.access.windows.get_mut(window_id).membership =
+                        LayoutMembership::Minimized { resume: None };
+                } else if let Some(ws_id) = self.access.windows.get(window_id).workspace() {
+                    self.access
+                        .remove_focus_children(ws_id, &[Child::Window(window_id)], now);
+                    self.strategies.for_workspace_mut(ws_id).detach_window(
+                        &mut self.access,
+                        window_id,
+                        now,
+                    );
+                    self.reveal_selection(ws_id);
+                    self.access.windows.get_mut(window_id).membership = LayoutMembership::Unmanaged;
+                }
+                self.access.slots.release(window_id);
+                if was_selected {
+                    // The window stays selected through the unmanaged override.
+                    self.unmanaged_selection = Some(window_id);
+                    // Restoring the guard saved before the detach keeps the
+                    // removal from the layout from starting a new focus-adoption guard.
+                    self.access.focus_adoption_until = guard;
+                }
+                tracing::info!(window_handle = %handle, %window_id, operation = "unmanage_window", "Window unmanaged from managed");
+            }
+        }
+    }
+
+    fn selected_window(&self) -> Option<WindowId> {
+        self.unmanaged_selection
+            .or_else(|| self.focused_window(self.current_workspace()))
+    }
+
+    fn recovery_geometry(&self, window_id: WindowId, workspace: WorkspaceId) -> PixelRect<U> {
+        let first_sight_border_box = self.access.windows.get(window_id).first_sight_border_box;
+        let monitor = self.access.workspaces.get(workspace).monitor;
+        recovery_geometry(
+            first_sight_border_box,
+            self.access.monitors.get(monitor).work_area,
+        )
+    }
+
+    fn attach_with_mode(
+        &mut self,
+        window_id: WindowId,
+        workspace: WorkspaceId,
+        mode: WindowMode,
+        now: Instant,
+    ) {
+        self.access
+            .windows
+            .get_mut(window_id)
+            .set_workspace(Some(workspace));
+        let rect = self.recovery_geometry(window_id, workspace);
+        let display_mode = window_mode_to_display_mode(mode, rect);
+        self.strategies.for_workspace_mut(workspace).attach_window(
+            &mut self.access,
+            window_id,
+            workspace,
+            display_mode,
+            None,
+            now,
+        );
+        self.access.register_window(workspace, window_id, now);
+        self.reveal_selection(workspace);
+        self.keep_selection_on_attached(window_id);
+    }
+
+    /// The selected window stays the same, so moving its selection into the
+    /// workspace does not start the focus-adoption guard.
+    fn keep_selection_on_attached(&mut self, window_id: WindowId) {
+        if self.unmanaged_selection == Some(window_id) {
+            self.unmanaged_selection = None;
+            let workspace = self
+                .access
+                .windows
+                .get(window_id)
+                .workspace()
+                .expect("attached window has a workspace");
+            self.adopt_focus_child(workspace, Child::Window(window_id));
+        }
+    }
+
+    fn hook_mode_and_workspace(
+        &self,
+        window_id: WindowId,
+    ) -> (
+        &'static str,
+        Option<crate::config::lua::hooks::HookWorkspace>,
+    ) {
+        let window = self.access.windows.get(window_id);
+        let mode = match window.membership {
+            LayoutMembership::Unmanaged | LayoutMembership::Minimized { resume: None } => {
+                "unmanaged"
+            }
+            LayoutMembership::Attached { workspace } => {
+                match self.window_display_mode(window_id, workspace) {
+                    crate::publication::DisplayMode::Tiling => "tiling",
+                    crate::publication::DisplayMode::Float => "float",
+                    crate::publication::DisplayMode::Fullscreen => "fullscreen",
+                }
+            }
+            LayoutMembership::Minimized { resume: Some(mode) } => match mode {
+                DisplayMode::Tiling => "tiling",
+                DisplayMode::Float { .. } => "float",
+                DisplayMode::Fullscreen => "fullscreen",
+            },
+        };
+        let workspace_id = window.workspace().or_else(|| {
+            self.access
+                .slots
+                .held_slot(window_id)
+                .map(|slot| self.access.slots.get(slot).workspace)
+        });
+        let workspace = workspace_id.map(|workspace_id| {
+            let workspace = self.access.workspaces.get(workspace_id);
+            crate::config::lua::hooks::HookWorkspace {
+                name: workspace.name.clone(),
+                monitor: self.access.origin_monitor_name(workspace_id),
+            }
+        });
+        (mode, workspace)
+    }
+
+    fn build_detected_user_hook(
+        &self,
+        window_id: WindowId,
+        snapshot: crate::config::lua::hooks::HookWindowSnapshot,
+        active: Rc<Cell<bool>>,
+    ) -> LocalBoxFuture<'static, ()> {
+        let owner = self.owner.clone();
+        let lua = self.lua.lua_vm().clone();
+        let configured = self.lua.on_window_detected().cloned();
+
+        Box::pin(async move {
+            if let Some(configured) = configured {
+                let mode_callback = hook_mode_callback(
+                    owner.clone(),
+                    active.clone(),
+                    window_id,
+                    Hub::set_window_mode,
+                );
+                let window = crate::config::lua::hooks::HookWindow::new(
+                    snapshot,
+                    active.clone(),
+                    window_id,
+                    mode_callback,
+                );
+                match lua.create_userdata(window) {
+                    Ok(window) => {
+                        if let Err(error) = configured.call_async::<()>(window).await {
+                            tracing::warn!(%window_id, %error, operation = "on_window_detected", "Detected hook failed");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%window_id, %error, operation = "on_window_detected", "Failed to create hook window");
+                    }
+                }
+            }
+
+            active.set(false);
+            drop(lua);
+        })
+    }
+
+    fn enqueue_changed_hook(&mut self, window_id: WindowId, now: Instant) {
+        let (fields, is_fullscreen, limits) = self.window_hook_snapshot(window_id);
+        let (snapshot_mode, snapshot_workspace) = self.hook_mode_and_workspace(window_id);
+        if crate::config::lua::hooks::should_changed_default_unmanage(&fields) {
+            if let Err(error) = self.set_window_mode(window_id, HookWindowMode::Unmanaged, now) {
+                tracing::warn!(%window_id, %error, operation = "changed_default", "Changed default failed; configured hook skipped");
+                return;
+            }
+            tracing::debug!(%window_id, operation = "changed_default", result = "unmanaged", "Changed default unmanaged window");
+        }
+
+        if self.lua.on_window_state_changed().is_some() {
+            let active = Rc::new(Cell::new(true));
+            let snapshot = crate::config::lua::hooks::HookWindowSnapshot {
+                fields,
+                mode: snapshot_mode,
+                workspace: snapshot_workspace,
+                is_fullscreen,
+                limits,
+            };
+            let future = self.build_changed_user_hook(window_id, snapshot, active.clone());
+            self.pending_hooks.push(PendingHook { future });
+        }
+    }
+
+    fn build_changed_user_hook(
+        &self,
+        window_id: WindowId,
+        snapshot: crate::config::lua::hooks::HookWindowSnapshot,
+        active: Rc<Cell<bool>>,
+    ) -> LocalBoxFuture<'static, ()> {
+        let owner = self.owner.clone();
+        let lua = self.lua.lua_vm().clone();
+        let configured = self.lua.on_window_state_changed().cloned();
+
+        Box::pin(async move {
+            if let Some(configured) = configured {
+                let mode_callback = hook_mode_callback(
+                    owner.clone(),
+                    active.clone(),
+                    window_id,
+                    Hub::set_window_mode,
+                );
+                let window = crate::config::lua::hooks::HookWindow::new(
+                    snapshot,
+                    active.clone(),
+                    window_id,
+                    mode_callback,
+                );
+                match lua.create_userdata(window) {
+                    Ok(window) => {
+                        if let Err(error) = configured.call_async::<()>(window).await {
+                            tracing::warn!(%window_id, %error, operation = "on_window_state_changed", "Changed hook failed");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%window_id, %error, operation = "on_window_state_changed", "Failed to create hook window");
+                    }
+                }
+            }
+
+            active.set(false);
+            drop(lua);
+        })
+    }
+
+    fn window_hook_snapshot(
+        &self,
+        window_id: WindowId,
+    ) -> (WindowHookFields, bool, [Option<f64>; 4]) {
+        let window = self.access.windows.get(window_id);
+        (
+            window
+                .metadata()
+                .expect("detected window has metadata")
+                .hook_fields(),
+            window.is_fullscreen,
+            hook_limit_values(window.limits),
+        )
     }
 
     fn execute(
@@ -668,7 +1268,7 @@ impl<U: crate::UnitKind> Hub<U> {
     }
 
     fn close_focused_window(&mut self) {
-        if let Some(id) = self.focused_window(self.current_workspace())
+        if let Some(id) = self.selected_window()
             && self.access.windows.contains(id)
         {
             tracing::debug!(window_handle = %self.window_handle(id), window_id = %id, operation = "close", result = "queued", "Core compositor command queued");
@@ -677,7 +1277,7 @@ impl<U: crate::UnitKind> Hub<U> {
         } else {
             tracing::debug!(
                 operation = "close",
-                reason = "no_managed_selection",
+                reason = "no_selection",
                 "Core close request ignored"
             );
         }
@@ -687,8 +1287,8 @@ impl<U: crate::UnitKind> Hub<U> {
         self.keymaps.switch_mode(name);
     }
 
-    /// Adopts an operating-system focus report. Adoption never starts the
-    /// guard, including the workspace or monitor switch it needs.
+    /// Adopting a focus change that the operating system reported never starts
+    /// the focus-adoption guard.
     fn adopt_focus_child(&mut self, workspace: WorkspaceId, child: Child) {
         self.access.focus.workspace_mut(workspace).select(child);
         if let Child::Window(window) = child {
@@ -700,7 +1300,6 @@ impl<U: crate::UnitKind> Hub<U> {
         self.reveal_selection(workspace);
     }
 
-    /// Focus `window_id` within its own workspace, without switching workspace.
     fn set_workspace_focus(&mut self, window_id: WindowId, now: Instant) {
         let ws = self
             .access
@@ -712,9 +1311,6 @@ impl<U: crate::UnitKind> Hub<U> {
         self.reveal_selection(ws);
     }
 
-    /// The window that has keyboard focus on the workspace, in any display mode. `None` when
-    /// the workspace is empty, a container has focus, or tiling focus is still uninitialized
-    /// and no float or fullscreen window has focus.
     fn focused_window(&self, ws_id: WorkspaceId) -> Option<WindowId> {
         match self.access.focus_state().workspace(ws_id).selected()? {
             Child::Window(id) => Some(id),
@@ -724,16 +1320,22 @@ impl<U: crate::UnitKind> Hub<U> {
 
     #[tracing::instrument(skip(self, now))]
     fn set_focus(&mut self, window_id: WindowId, now: Instant) {
-        tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, prior_workspace = %self.current_workspace(), workspace = ?self.access.windows.get(window_id).workspace(), operation = "set_focus", "Core focus requested");
-        let ws = self
-            .access
-            .windows
-            .get(window_id)
-            .workspace()
-            .expect("non-minimized window has a workspace");
-        self.set_workspace_focus(window_id, now);
-        self.focus_workspace_with_id(ws);
-        self.protect_focus_request(now);
+        let window = self.access.windows.get(window_id);
+        tracing::debug!(window_handle = %window.handle, %window_id, prior_workspace = %self.current_workspace(), workspace = ?window.workspace(), detected = window.is_detected(), operation = "set_focus", "Core focus requested");
+        match window.membership {
+            LayoutMembership::Attached { workspace } => {
+                self.unmanaged_selection = None;
+                self.set_workspace_focus(window_id, now);
+                self.focus_workspace_with_id(workspace);
+                self.protect_focus_request(now);
+            }
+            LayoutMembership::Unmanaged => {
+                self.unmanaged_selection = Some(window_id);
+                self.clear_urgency(window_id);
+                self.access.focus_adoption_until = Some(now + FOCUS_ADOPTION_GUARD);
+            }
+            LayoutMembership::Minimized { .. } => {}
+        }
     }
 
     fn visible_workspaces(&self) -> Vec<WorkspaceId> {
@@ -753,23 +1355,29 @@ impl<U: crate::UnitKind> Hub<U> {
     #[tracing::instrument(skip(self, now))]
     fn delete_window(&mut self, id: WindowId, now: Instant) {
         let window = self.access.windows.get(id);
-        tracing::info!(window_handle = %window.handle, window_id = %id, prior_workspace = ?window.workspace(), minimized = window.is_minimized(), operation = "delete_window", "Core window removed");
-        if window.is_minimized() {
-            self.minimized_windows.retain(|&(w, _)| w != id);
-        } else {
-            let ws_id = window
-                .workspace()
-                .expect("non-minimized window has a workspace");
-            self.access
-                .remove_focus_children(ws_id, &[Child::Window(id)], now);
-            self.strategies
-                .for_workspace_mut(ws_id)
-                .detach_window(&mut self.access, id, now);
-            self.reveal_selection(ws_id);
+        tracing::info!(window_handle = %window.handle, window_id = %id, detected = window.is_detected(), prior_workspace = ?window.workspace(), minimized = window.is_minimized(), operation = "delete_window", "Core window removed");
+        match window.membership {
+            LayoutMembership::Unmanaged | LayoutMembership::Minimized { .. } => {
+                // No strategy holds the window in these states.
+            }
+            LayoutMembership::Attached { workspace } => {
+                self.access
+                    .remove_focus_children(workspace, &[Child::Window(id)], now);
+                self.strategies.for_workspace_mut(workspace).detach_window(
+                    &mut self.access,
+                    id,
+                    now,
+                );
+                self.reveal_selection(workspace);
+            }
         }
 
         self.access.slots.release(id);
         self.access.windows.delete(id);
+
+        if self.unmanaged_selection == Some(id) {
+            self.unmanaged_selection = None;
+        }
     }
 
     fn mark_urgent(&mut self, id: WindowId) {
@@ -781,8 +1389,7 @@ impl<U: crate::UnitKind> Hub<U> {
     }
 
     fn is_selected(&self, id: WindowId) -> bool {
-        let ws = self.current_workspace();
-        self.focused_window(ws) == Some(id)
+        self.selected_window() == Some(id)
     }
 
     #[tracing::instrument(skip(self, now))]
@@ -793,6 +1400,10 @@ impl<U: crate::UnitKind> Hub<U> {
     ) -> bool {
         match action.into() {
             TilingAction::Strategy(action) => {
+                if let Some(id) = self.unmanaged_selection {
+                    tracing::debug!(?action, window_handle = %self.window_handle(id), %id, membership = ?self.access.windows.get(id).membership, "Core layout action skipped for unmanaged selection");
+                    return false;
+                }
                 let ws_id = self.current_workspace();
                 let selection_before = self.focused_window(ws_id);
                 let mode_before = selection_before.map(|id| self.window_display_mode(id, ws_id));
@@ -833,7 +1444,6 @@ impl<U: crate::UnitKind> Hub<U> {
     }
 
     fn published_state(&self) -> crate::publication::PublishedState<U> {
-        use crate::publication::DisplayMode as PubDisplayMode;
         use crate::publication::{
             ManagedWindow, PublishedMonitor, PublishedState, PublishedWorkspace,
         };
@@ -876,21 +1486,31 @@ impl<U: crate::UnitKind> Hub<U> {
         let mut windows = std::collections::HashMap::new();
         for wid in self.access.windows.sorted_ids() {
             let w = self.access.windows.get(wid);
+            if matches!(w.metadata, WindowMetadataState::Pending(_)) || !w.is_managed() {
+                continue;
+            }
             let minimized = w.is_minimized();
             let display_mode = if minimized {
-                self.minimized_windows
-                    .iter()
-                    .find(|&&(id, _)| id == wid)
-                    .map(|&(_, mode)| to_pub_display_mode(mode))
-                    .unwrap_or(PubDisplayMode::Tiling)
+                match w.membership {
+                    LayoutMembership::Minimized { resume: Some(mode) } => {
+                        Some(to_pub_display_mode(mode))
+                    }
+                    LayoutMembership::Minimized { resume: None } => None,
+                    _ => unreachable!(),
+                }
             } else {
-                let ws = w.workspace().expect("non-minimized window has a workspace");
-                self.window_display_mode(wid, ws)
+                let ws = w
+                    .workspace()
+                    .expect("managed non-minimized window has a workspace");
+                Some(self.window_display_mode(wid, ws))
             };
             windows.insert(
                 w.handle,
                 ManagedWindow {
-                    metadata: w.metadata.clone_box(),
+                    metadata: w
+                        .metadata()
+                        .expect("detected window has metadata")
+                        .clone_box(),
                     workspace: w.workspace(),
                     display_mode,
                     minimized,
@@ -918,16 +1538,14 @@ impl<U: crate::UnitKind> Hub<U> {
             })
             .collect();
 
-        let focused_window = self
-            .focused_window(current_ws)
-            .map(|wid| self.window_handle(wid));
+        let selected_window = self.selected_window().map(|wid| self.window_handle(wid));
 
         PublishedState {
             appearance: self.config.appearance.clone(),
             monitors,
             workspaces,
             windows,
-            selected_window: focused_window,
+            selected_window,
             focused_monitor: self
                 .access
                 .monitors
@@ -1037,17 +1655,12 @@ impl FocusState {
     }
 }
 
-/// Whether a change of the focused monitor, or of a monitor's active
-/// workspace, protects the resulting selection with the focus-adoption guard.
-/// A focus request protects its result separately, through
-/// [`Hub::protect_focus_request`], because it does so even when nothing changes.
+/// The rule for whether a change of the focused monitor, or of a monitor's
+/// active workspace, protects the resulting selection with the focus-adoption
+/// guard.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SwitchProtection {
-    /// Protects the result when the focused monitor's active selection changes,
-    /// as a monitor topology change does.
     OnSelectionChange(Instant),
-    /// Initialization, adoption of an operating-system focus report, and a
-    /// switch whose caller protects the result itself.
     Never,
 }
 
@@ -1101,9 +1714,6 @@ impl SwitchProtection {
 }
 
 impl<U: crate::UnitKind> HubAccess<U> {
-    /// Adds `window` to the workspace's history behind its selection. A window
-    /// that becomes the selection of the focused monitor's active workspace is
-    /// protected like any other change of that selection.
     pub(super) fn register_window(
         &mut self,
         workspace: WorkspaceId,
@@ -1118,17 +1728,11 @@ impl<U: crate::UnitKind> HubAccess<U> {
         }
     }
 
-    /// Selects `child` in the workspace. On the focused monitor's active
-    /// workspace this clears the window's urgency and starts the focus-adoption
-    /// guard, even when `child` was already selected.
     pub(super) fn select(&mut self, workspace: WorkspaceId, child: Child, now: Instant) {
         self.focus.workspace_mut(workspace).select(child);
         self.protect_if_active(workspace, now);
     }
 
-    /// Removes every one of `children` from the workspace's history in one
-    /// step. When that changes the selection of the focused monitor's active
-    /// workspace, the new selection is protected.
     pub(super) fn remove_focus_children(
         &mut self,
         workspace: WorkspaceId,
@@ -1171,8 +1775,6 @@ impl<U: crate::UnitKind> HubAccess<U> {
         }
     }
 
-    /// Clears the urgency of the focused monitor's active selection and starts
-    /// the focus-adoption guard.
     fn protect_active_selection(&mut self, now: Instant) {
         if let Some(Child::Window(window)) = self.active_selection() {
             self.windows.get_mut(window).urgent = false;
@@ -1182,10 +1784,8 @@ impl<U: crate::UnitKind> HubAccess<U> {
 }
 
 impl<U: crate::UnitKind> HubAccess<U> {
-    /// The monitor name a workspace's layout entry is keyed under.
-    ///
-    /// For a parked workspace this is the origin monitor recorded at unplug,
-    /// not the monitor now hosting it.
+    /// The name of the monitor whose layout entry holds the workspace, which for a
+    /// parked workspace is the monitor it was unplugged from rather than its host.
     pub(super) fn origin_monitor_name(&self, ws_id: WorkspaceId) -> String {
         let ws = self.workspaces.get(ws_id);
         match ws.origin() {
@@ -1256,7 +1856,8 @@ impl<U: crate::UnitKind> HubAccess<U> {
         self.border_for_scale(self.monitors.get(monitor).layout_scale())
     }
 
-    /// Rounds thickness once so opposite edges do not round apart by a pixel.
+    /// Every edge uses this one rounded thickness, so opposite edges never
+    /// differ by a pixel.
     pub(super) fn border_for_scale(&self, scale: f64) -> Length<U> {
         Length::round(FractionalLength::from_pixels(self.tiling.border_size).to_unit::<U>(scale))
     }
@@ -1270,9 +1871,106 @@ fn to_pub_display_mode<U>(mode: DisplayMode<U>) -> crate::publication::DisplayMo
     }
 }
 
-/// Lua actions reach the live Hub through its weak owner, so a binding from a
-/// replaced VM acts on the current configuration. The Lua actions supply the
-/// time, so nothing here reads the clock.
+struct WindowDetection<U> {
+    fields: WindowHookFields,
+    is_fullscreen: bool,
+    limits: SizeLimits<U>,
+    is_root: Option<bool>,
+    elevated: Option<bool>,
+    native_fullscreen: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookWindowMode {
+    Tiling,
+    Float,
+    Fullscreen,
+    Unmanaged,
+}
+
+impl From<Option<WindowMode>> for HookWindowMode {
+    fn from(mode: Option<WindowMode>) -> Self {
+        match mode {
+            Some(WindowMode::Tiling) => Self::Tiling,
+            Some(WindowMode::Float) => Self::Float,
+            Some(WindowMode::Fullscreen) => Self::Fullscreen,
+            None => Self::Unmanaged,
+        }
+    }
+}
+
+impl HookWindowMode {
+    fn managed(self) -> Option<WindowMode> {
+        match self {
+            Self::Tiling => Some(WindowMode::Tiling),
+            Self::Float => Some(WindowMode::Float),
+            Self::Fullscreen => Some(WindowMode::Fullscreen),
+            Self::Unmanaged => None,
+        }
+    }
+}
+
+fn recovery_geometry<U: Copy>(
+    first_sight_border_box: Option<PixelRect<U>>,
+    target_work_area: PixelRect<U>,
+) -> PixelRect<U> {
+    first_sight_border_box.unwrap_or(target_work_area)
+}
+
+fn display_mode_matches_window_mode<U>(display_mode: DisplayMode<U>, mode: WindowMode) -> bool {
+    matches!(
+        (display_mode, mode),
+        (DisplayMode::Tiling, WindowMode::Tiling)
+            | (DisplayMode::Float { .. }, WindowMode::Float)
+            | (DisplayMode::Fullscreen, WindowMode::Fullscreen)
+    )
+}
+
+fn window_mode_to_display_mode<U: Copy>(
+    mode: WindowMode,
+    border_box: PixelRect<U>,
+) -> DisplayMode<U> {
+    match mode {
+        WindowMode::Tiling => DisplayMode::Tiling,
+        WindowMode::Float => DisplayMode::Float { border_box },
+        WindowMode::Fullscreen => DisplayMode::Fullscreen,
+    }
+}
+
+fn hook_limit_values<U>(limits: SizeLimits<U>) -> [Option<f64>; 4] {
+    [
+        limits.min_width.map(|limit| limit.value()),
+        limits.min_height.map(|limit| limit.value()),
+        limits.max_width.map(|limit| limit.value()),
+        limits.max_height.map(|limit| limit.value()),
+    ]
+}
+
+fn hook_mode_callback<U: crate::UnitKind>(
+    owner: Weak<RefCell<Hub<U>>>,
+    active: Rc<Cell<bool>>,
+    window_id: WindowId,
+    apply: fn(&mut Hub<U>, WindowId, HookWindowMode, Instant) -> mlua::Result<()>,
+) -> crate::config::lua::hooks::ModeCallback {
+    Rc::new(move |mode| {
+        if !active.get() {
+            return Err("hook invocation has ended".to_string());
+        }
+        let Some(owner) = owner.upgrade() else {
+            return Err("Dome has stopped".to_string());
+        };
+        // Lua passes no processing time to a hook's mode method.
+        apply(
+            &mut owner.borrow_mut(),
+            window_id,
+            mode.into(),
+            Instant::now(),
+        )
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Every action returns an error once the owner has been dropped.
 impl<U: crate::UnitKind> ActionTarget for Weak<RefCell<Hub<U>>> {
     fn handle_tiling_action(&self, action: TilingAction, now: Instant) -> anyhow::Result<()> {
         mutate(self, |hub| {

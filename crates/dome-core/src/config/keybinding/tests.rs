@@ -1,6 +1,3 @@
-//! Keymap loading tests: a Lua config goes in and the published bindings come
-//! out. No binding runs and no Core is involved.
-
 use crate::config::{Keystroke, LuaRuntime, Modifiers};
 use crate::core::Length;
 use crate::tests::fixtures::configuration::{load_config, try_load_config};
@@ -19,7 +16,6 @@ fn load_keymaps_table_replaces_bundled_and_absent_or_non_table_keeps_bundled() {
     assert_eq!(loaded.keymaps, ["main meta+h"]);
 }
 
-/// Unlike `load_config`, keeps modes that bind no keystroke.
 fn published_modes(source: &str) -> Vec<String> {
     let (runtime, _) = futures::executor::block_on(LuaRuntime::load(
         "config.lua".to_owned(),
@@ -141,23 +137,6 @@ fn load_second_dome_defaults_call_returns_fresh_table() {
     );
     assert_eq!(loaded.config.tiling.border_size, Length::new(7));
     assert_eq!(loaded.keymaps, bundled);
-}
-
-#[test]
-fn load_edited_defaults_changes_only_edited_bindings() {
-    let mut expected = load_config("return dome.defaults()").keymaps;
-    assert!(expected.iter().any(|binding| binding == "main alt+l"));
-    expected.retain(|binding| binding != "main alt+l");
-    expected.push("main meta+x".to_owned());
-    expected.sort();
-    let loaded = load_config(
-        "local config = dome.defaults()
-        config.keymaps.main[Meta + 'x'] = function(a) a.execute('added') end
-        config.keymaps.main[Alt + 'h'] = function(a) a.execute('replaced') end
-        config.keymaps.main[Alt + 'l'] = nil
-        return { keymaps = config.keymaps }",
-    );
-    assert_eq!(loaded.keymaps, expected);
 }
 
 fn alt_swapped_for_meta(binding: &str) -> String {

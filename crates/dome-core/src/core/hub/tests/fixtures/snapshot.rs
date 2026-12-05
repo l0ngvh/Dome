@@ -253,7 +253,6 @@ fn placement_lines<U>(
         .collect();
     windows.sort_by_key(|(label, _)| *label);
     let mut lines: Vec<_> = windows.into_iter().map(|(_, line)| line).collect();
-    // A tab bar starts at its container's corner, so this keeps containers in position order.
     let mut container_lines: Vec<_> = tabbed_containers
         .iter()
         .map(|container| {
@@ -278,6 +277,8 @@ fn placement_lines<U>(
             (position, line)
         })
         .collect();
+    // A tab bar starts at its container's corner, so sorting by the tab bar's
+    // position string gives containers a stable order by position.
     container_lines.sort();
     lines.extend(container_lines.into_iter().map(|(_, line)| line));
     lines

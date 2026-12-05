@@ -8,6 +8,51 @@ use crate::{FractionalLength, Logical, MonitorHandle, PixelRect, ReportedMonitor
 use crate::{LimitObservation, LimitUpdate};
 
 #[test]
+fn minimized_float_mode_comparison_preserves_saved_rectangle() {
+    let saved_rectangle = PixelRect::<Logical>::new(17, 9, 43, 11);
+
+    assert!(super::display_mode_matches_window_mode(
+        super::DisplayMode::Float {
+            border_box: saved_rectangle,
+        },
+        super::WindowMode::Float,
+    ));
+    assert!(!super::display_mode_matches_window_mode(
+        super::DisplayMode::Float {
+            border_box: saved_rectangle,
+        },
+        super::WindowMode::Tiling,
+    ));
+}
+
+#[test]
+fn float_recovery_uses_target_workspace_work_area_without_first_sight_geometry() {
+    let primary_work_area = PixelRect::<Logical>::new(0, 0, 100, 20);
+    let target_work_area = PixelRect::<Logical>::new(100, 0, 80, 20);
+
+    assert_eq!(
+        super::recovery_geometry(None, target_work_area),
+        target_work_area,
+    );
+    assert_ne!(
+        super::recovery_geometry(None, target_work_area),
+        primary_work_area,
+        "a float saved on an unfocused monitor must not use the focused monitor's work area",
+    );
+}
+
+#[test]
+fn float_recovery_prefers_first_sight_geometry() {
+    let first_sight = PixelRect::<Logical>::new(130, 3, 30, 10);
+    let target_work_area = PixelRect::<Logical>::new(100, 0, 80, 20);
+
+    assert_eq!(
+        super::recovery_geometry(Some(first_sight), target_work_area),
+        first_sight,
+    );
+}
+
+#[test]
 fn initial_topology_exposes_every_monitor() {
     let mut east = reported("east", 100, 21);
     east.cg_display_id = Some(21);
@@ -400,11 +445,9 @@ fn action_effects_are_immediate_and_propagate_errors() {
 
 #[test]
 fn admission_and_readmission_use_handles_and_stale_observations_do_nothing() {
-    let mut dome = TestDome::new("return { ignore = { { title = 'ignored' } } }");
+    let mut dome = TestDome::new("return {}");
     let handle = WindowHandle::new(isize::MAX);
     let frame = PixelRect::<Logical>::new(0, 0, 100, 80);
-    dome.open_as(handle, window_in("ignored", frame));
-    assert!(!dome.published_state().windows.contains_key(&handle));
 
     dome.open_as(handle, window_in("first", frame));
     assert_eq!(dome.published_state().selected_window, Some(handle));

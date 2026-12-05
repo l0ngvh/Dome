@@ -50,8 +50,7 @@ enum CliCommand {
     FocusMonitorUp,
     FocusMonitorDown,
     FocusMonitor {
-        // Never matched against the four direction words, which have their own
-        // commands, so a monitor named `left` stays reachable.
+        // Always a monitor name, even when the name is `left` or `up`.
         name: String,
     },
     MoveLeft,
@@ -181,7 +180,8 @@ impl From<CliCommand> for Dispatch {
     }
 }
 
-/// The running dome that a command talks to.
+/// Connection to the running dome daemon, covering the requests the command line
+/// can send.
 trait Client {
     fn ping(&self) -> bool;
     fn action(&self, action: &Action) -> anyhow::Result<()>;
@@ -338,16 +338,13 @@ fn group_key<'a>(ws: &'a WorkspaceInfo, monitors: &[MonitorDetails]) -> GroupKey
     }
 }
 
-// Numeric names sort before text names.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum NameKey<'a> {
-    /// The text breaks a tie between equal values such as `1` and `01`.
     Numeric(i128, &'a str),
     Text(&'a str),
 }
 
-// `i128::from_str` accepts exactly `[+-]?[0-9]+`. A name past the `i128` range fails to
-// parse and sorts as text.
+// `i128::from_str` accepts only `[+-]?[0-9]+` within the `i128` range.
 fn name_key(name: &str) -> NameKey<'_> {
     match name.parse::<i128>() {
         Ok(value) => NameKey::Numeric(value, name),

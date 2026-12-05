@@ -134,14 +134,14 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
                 panic!("scrolling {ws_id}: detaching {container}, which is no column")
             });
         state.columns.remove(index);
-        // The column and its windows leave in one step, so no window inside it
-        // becomes the selection on the way out.
         let mut departing = Vec::new();
         for id in Self::column_windows(hub, container) {
             self.window_states.remove(&id);
             departing.push(Child::Window(id));
         }
         departing.push(Child::Container(container));
+        // Removing the children one at a time could select a departing window before that
+        // window is removed.
         hub.remove_focus_children(ws_id, &departing, now);
         self.compute_placement(hub, ws_id);
     }

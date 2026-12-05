@@ -193,8 +193,6 @@ fn read_bindings(
     Ok(out)
 }
 
-// A typed key would label as "userdata", so read it first and keep the raw text
-// as the fallback for a string that does not parse.
 fn binding_label(key: &mlua::Value, cx: &mut LoadContext) -> String {
     match Keystroke::from_lua_value(key, cx) {
         Ok(keystroke) => keystroke.to_string(),

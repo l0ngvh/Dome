@@ -6,7 +6,6 @@ use super::node::{Dimension, Length, MonitorId, PixelRect, WorkspaceId};
 use crate::config::lua::deserializer::{FromLuaValue, LoadContext, as_table};
 use crate::publication::Attachment;
 
-/// What a platform reconcile reports for one monitor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReportedMonitor<U> {
     pub handle: crate::MonitorHandle,
@@ -34,7 +33,7 @@ impl FromLuaValue for ReservedArea {
 }
 
 /// Selects a monitor by direction from the focused one, or by its stable unique
-/// name. The core counterpart to the wire `MonitorTarget`.
+/// name.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MonitorSelector {
     Up,
@@ -59,9 +58,8 @@ impl From<&crate::action::MonitorTarget> for MonitorSelector {
 }
 
 impl<U: crate::UnitKind> Hub<U> {
-    /// Applies a complete, nonempty snapshot of distinct monitor handles.
-    /// `primary` must identify a monitor in the snapshot. Invalid runtime
-    /// input is logged and leaves the prior topology untouched.
+    /// `monitors` must be a complete, nonempty snapshot with distinct handles,
+    /// and `primary` must identify a monitor in that snapshot.
     pub(crate) fn apply_monitors(
         &mut self,
         monitors: Vec<ReportedMonitor<U>>,
@@ -125,9 +123,8 @@ impl<U: crate::UnitKind> Hub<U> {
                 }
             }
             if focused_primary {
-                // The carried monitor keeps its active workspace, so the
-                // selection does not change. The old identity is gone, so it
-                // cannot be read for a comparison either.
+                // Switch protection is unnecessary because the carried monitor
+                // keeps its active workspace.
                 self.set_focused_monitor_context(primary_id, SwitchProtection::Never);
             }
             self.access.primary_monitor = primary_id;
@@ -275,6 +272,7 @@ impl<U: crate::UnitKind> Hub<U> {
             return false;
         };
         tracing::debug!(prior_monitor_handle = %self.access.monitors.get(self.access.focused_monitor()).handle, monitor_handle = %self.access.monitors.get(target_id).handle, operation = "focus_monitor", "Core monitor focus requested");
+        self.unmanaged_selection = None;
         self.set_focused_monitor_context(target_id, SwitchProtection::Never);
         self.protect_focus_request(now);
         true
@@ -282,6 +280,10 @@ impl<U: crate::UnitKind> Hub<U> {
 
     #[tracing::instrument(skip(self, now))]
     pub(super) fn move_focused_to_monitor(&mut self, target: &MonitorSelector, now: Instant) {
+        if let Some(id) = self.unmanaged_selection {
+            tracing::debug!(window_handle = %self.window_handle(id), %id, membership = ?self.access.windows.get(id).membership, ?target, operation = "move_to_monitor", "Core monitor move skipped for unmanaged selection");
+            return;
+        }
         let Some(target_id) = self.find_monitor_by_target(target) else {
             tracing::debug!(
                 ?target,
@@ -450,7 +452,6 @@ impl<U: crate::UnitKind> Hub<U> {
             .or(returning.first())
             .copied();
 
-        // A new default alongside returning workspaces could duplicate the name "0".
         let active = match returning_active {
             Some(ws_id) => ws_id,
             None => self.create_workspace("0".to_string(), monitor_id),
@@ -472,7 +473,6 @@ impl<U: crate::UnitKind> Hub<U> {
             self.set_focused_monitor_context(primary, SwitchProtection::OnSelectionChange(now));
         }
 
-        // Attached workspaces have no origin until their monitor departs.
         let this_origin = self.access.monitors.get(monitor_id).unique_name.clone();
         tracing::info!(monitor_handle = %self.access.monitors.get(monitor_id).handle, %monitor_id, operation = "remove_monitor", "Core monitor removed");
         let ws_on_this: Vec<WorkspaceId> = self
@@ -485,11 +485,14 @@ impl<U: crate::UnitKind> Hub<U> {
 
         let host = self.access.monitors.get(primary);
         let (work_area, scale) = (host.work_area, host.layout_scale());
-        // Parked workspaces belong to the primary, so all workspaces here are attached.
+        // Parked workspaces already live on the primary monitor, so none of these
+        // workspaces is parked and replacing its attachment loses no origin.
         for ws_id in ws_on_this {
             let ws = self.access.workspaces.get_mut(ws_id);
             ws.monitor = primary;
             ws.attachment = Attachment::Parked {
+                // The origin records the monitor that showed the workspace before
+                // parking.
                 origin: this_origin.clone(),
             };
             tracing::info!(workspace = %ws_id, prior_monitor_handle = %self.access.monitors.get(monitor_id).handle, monitor_handle = %self.access.monitors.get(primary).handle, origin = %this_origin, operation = "park_workspace", "Core workspace parked on primary monitor");
@@ -534,7 +537,7 @@ impl<U: crate::UnitKind> Hub<U> {
                     .get(self.access.focused_monitor())
                     .work_area;
                 // Doubled centres, so an odd extent does not lose half a unit to integer
-                // division. Only differences of centres are used, so the factor cancels.
+                // division.
                 let cx2 = 2 * current.x().offset() + current.width().offset();
                 let cy2 = 2 * current.y().offset() + current.height().offset();
 
@@ -633,7 +636,8 @@ pub(super) struct Monitor<U> {
     /// position, left to right. The same arrangement always yields the same
     /// names.
     pub(super) unique_name: String,
-    /// `CGDirectDisplayID`. Windows has no stable counterpart, so `None` there.
+    /// The macOS display identifier. It is `None` on Windows, which has no
+    /// stable equivalent.
     pub(super) cg_display_id: Option<u32>,
     /// Win32 szDevice (`\\.\DISPLAY1`). `None` on macOS. Restamped every
     /// reconcile because Windows can move it to another display.
@@ -643,8 +647,8 @@ pub(super) struct Monitor<U> {
     pub(super) work_area: PixelRect<U>,
     /// The work area the operating system reports, before the reserved area.
     pub(super) system_work_area: PixelRect<U>,
-    /// The inset set the config's `reserved_area` function last returned for
-    /// this monitor.
+    /// The inset that the configuration's `reserved_area` function last returned
+    /// for this monitor.
     reserved_area: ReservedArea,
     pub(super) scale: Option<f64>,
     active_workspace: WorkspaceId,
@@ -719,8 +723,6 @@ fn validate_runtime_monitors<U>(
     Ok(())
 }
 
-/// Two optional scales are equal when both absent or both present with identical
-/// bit patterns.
 fn scale_eq(a: Option<f64>, b: Option<f64>) -> bool {
     match (a, b) {
         (None, None) => true,

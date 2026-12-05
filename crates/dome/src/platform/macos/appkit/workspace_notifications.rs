@@ -187,7 +187,8 @@ fn setup_app_observers(listener: &mut NativeListener, sender: EventSender<Native
         )
     });
 
-    // A screen can wake while locked, so wait for unlock before resuming Accessibility calls.
+    // The screen can wake while still locked. Only the unlock notification shows that the
+    // session is usable again.
     listener.distributed_observers.push(unsafe {
         let sender = sender.clone();
         distributed_center.addObserverForName_object_queue_usingBlock(

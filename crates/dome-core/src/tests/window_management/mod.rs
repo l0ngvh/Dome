@@ -1,6 +1,9 @@
+mod detected_hooks;
 mod effects;
 mod focus_adoption;
+mod lifetimes;
 mod minimize;
 mod monitor_selectors;
 mod successor;
+mod unmanaged_selection;
 mod workspaces_and_monitors;

@@ -53,8 +53,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         self.tiling_windows.remove(&window_id);
     }
 
-    /// Attach a `Child` (window or container) to a workspace. Tries to insert the child next to
-    /// the focused child, along that child's spawn direction.
     pub(super) fn attach_child_according_to_spawn_direction(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -157,7 +155,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         self.compute_placement(hub, ws_id);
     }
 
-    /// Detach a `Child` (window or container) from its workspace.
     pub(super) fn detach_child(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -208,13 +205,14 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
             .find(|&pid| self.tiling_containers.get(&pid).unwrap().is_tabbed)
     }
 
-    /// Discard `subtree`. Returns its windows, which the caller re-homes.
+    /// The returned windows are not freed.
     pub(super) fn free_container_subtree(
         &mut self,
         hub: &mut HubAccess<U>,
         subtree: Child,
     ) -> Vec<WindowId> {
-        // Ordered before `take_windows`, which frees the entities the walk traverses.
+        // This loop must run while the hub containers still exist, because the walk follows
+        // them.
         for node in hub.children_dfs(subtree) {
             if let Child::Container(cid) = node {
                 self.tiling_containers.remove(&cid);
@@ -268,8 +266,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         })
     }
 
-    /// Ensures all child containers have different direction than their parent.
-    /// Skips tabbed containers.
     pub(super) fn maintain_direction_invariance(&mut self, hub: &HubAccess<U>, parent: Parent) {
         let container_id = match parent {
             Parent::Container(id) => id,
@@ -300,7 +296,7 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         }
     }
 
-    /// Replace anchor with a new container containing the given `children`.
+    /// `children` must include `anchor`, or the anchor drops out of the tree.
     pub(super) fn replace_anchor_with_container(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -388,8 +384,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         }
     }
 
-    /// Remove every selectable node of `subtree` from `workspace` history in
-    /// one step, so no node inside it becomes the selection on the way out.
     fn forget_subtree(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -398,15 +392,16 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         now: Instant,
     ) {
         let nodes = hub.children_dfs(subtree);
+        // Removing the nodes one at a time could select a node of `subtree` before that node
+        // is removed.
         hub.remove_focus_children(workspace, &nodes, now);
     }
 }
 
-/// Parent role in the partition tree. A `Container` parents other nodes. A
-/// `Workspace` parents only the root node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Parent {
     Container(ContainerId),
+    /// Only the root node of a workspace has a workspace parent.
     Workspace(WorkspaceId),
 }
 
@@ -419,7 +414,6 @@ impl std::fmt::Display for Parent {
     }
 }
 
-/// Per-window tiling state.
 #[derive(Debug)]
 pub(super) struct TilingWindowData<U> {
     pub(super) parent: Parent,

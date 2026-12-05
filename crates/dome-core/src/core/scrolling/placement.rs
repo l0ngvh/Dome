@@ -32,9 +32,9 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
                 .zip(&constraints)
                 .map(|(share, c)| apply_max_constraint(c.max_height, share).0)
                 .collect();
-            // The windows stay together, so the height a capped window frees is split between
-            // the top and the bottom of the column.
             let stack_h: FractionalLength<U> = heights.iter().copied().sum();
+            // Capped windows can leave the stack shorter than the column. Centering the stack
+            // keeps the windows adjacent instead of spreading the extra height between them.
             let mut y = rect.y + ((rect.height - stack_h) / 2.0).max(FractionalOffset::ZERO);
             for ((window_id, c), height) in windows.into_iter().zip(&constraints).zip(heights) {
                 let (width, x_offset) = apply_max_constraint(c.max_width, rect.width);
@@ -51,9 +51,7 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
         self.scroll_into_view(hub, ws_id, &rects);
     }
 
-    /// Column rectangles left to right, in unscrolled workspace space. A row narrower than the
-    /// work area starts at half the free width. A column's height exceeds the usable height when
-    /// its windows' minimum heights add up past it.
+    /// The rectangles are in unscrolled workspace space.
     pub(super) fn column_dimensions(
         &self,
         hub: &HubAccess<U>,
@@ -117,9 +115,6 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
         )
     }
 
-    /// When `highlighted` is true, the selected column and its visible windows, or else the
-    /// workspace's tiling focus, paint highlighted. Columns are never tabbed, so no container
-    /// is published.
     pub(super) fn collect_tiling_placements(
         &self,
         hub: &HubAccess<U>,
@@ -170,9 +165,6 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
         (windows, Vec::new())
     }
 
-    /// Each window's share of the column height, top to bottom, with maximum heights ignored.
-    /// The windows share the height equally, except that a window with a larger minimum keeps
-    /// its minimum.
     fn window_heights(
         &self,
         hub: &HubAccess<U>,
@@ -199,7 +191,6 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
         }
     }
 
-    /// Resolves the window's constraints against the work area and scale of the workspace.
     fn effective_constraints(
         &self,
         hub: &HubAccess<U>,
@@ -217,8 +208,6 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
     }
 }
 
-/// The largest horizontal offset, then the largest vertical offset of each column. Each is zero
-/// when the content fits.
 pub(super) fn max_offsets<U>(
     columns: &[Dimension<U>],
     work_area: PixelRect<U>,

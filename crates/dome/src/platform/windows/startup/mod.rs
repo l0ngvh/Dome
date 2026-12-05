@@ -409,11 +409,10 @@ impl Drop for Apartment {
     }
 }
 
-/// Must match the id in the resource script the build embeds.
+/// The value must match the tray icon identifier in the resource script that the build
+/// embeds.
 const TRAY_ICON_RESOURCE_ID: u16 = 1;
 
-/// Returns an error unless the process has Per-Monitor V2 DPI awareness.
-/// Geometry and rendering require this awareness mode.
 fn ensure_per_monitor_v2_awareness() -> anyhow::Result<()> {
     let result =
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -422,7 +421,6 @@ fn ensure_per_monitor_v2_awareness() -> anyhow::Result<()> {
     }
     let err = result.unwrap_err();
 
-    // These awareness-query APIs require Windows 10 1803 or later.
     let current_ctx = unsafe { GetDpiAwarenessContextForProcess(GetCurrentProcess()) };
     let is_pmv2 = unsafe {
         AreDpiAwarenessContextsEqual(current_ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)

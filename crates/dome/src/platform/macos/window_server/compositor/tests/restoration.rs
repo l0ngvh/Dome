@@ -55,6 +55,43 @@ async fn shutdown_restores_admitted_windows_centered_in_system_work_area() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn managed_to_unmanaged_release_restores_a_parked_native_window() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness =
+                CompositorHarness::start(CONFIG, vec![primary_monitor()], windows.clone()).await;
+            admit(&mut harness, id, Rc::new(windows.clone())).await;
+            harness.handle().handle_action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "away".into(),
+                    monitor: None,
+                },
+            });
+            harness.step();
+            let parked = windows.frame(id);
+            assert_eq!(parked.x().value(), AREA.right().value() - 1);
+
+            let mut unmanaged = harness.latest.clone();
+            unmanaged.windows.remove(&id);
+            harness.compositor.receive_update(
+                dome_core::DomeUpdate {
+                    state: unmanaged.clone(),
+                    commands: Vec::new(),
+                },
+                harness.now(),
+            );
+            harness.latest = unmanaged;
+
+            assert!(!harness.latest.windows.contains_key(&id));
+            assert_eq!(windows.frame(id), CENTERED);
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn shutdown_skips_logically_minimized_window() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -86,15 +123,14 @@ async fn shutdown_skips_window_without_core_membership() {
             let windows =
                 SimulatedWindowServer::new(&[(rejected, INITIAL), (accepted, INITIAL)]);
             let mut harness = CompositorHarness::start(
-                "return { ignore = {{ app = 'Rejected', bundle_id = 'test.rejected' }}, border_size = 0, minimum_width = 1, minimum_height = 1, partition_tree = { automatic_tiling = true, tab_bar_height = 1 } }",
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, partition_tree = { automatic_tiling = true, tab_bar_height = 1 } }",
                 vec![primary_monitor()],
                 windows.clone(),
             )
             .await;
             harness.server.state.borrow_mut().apps.insert(PROCESS_ID, true);
             let mut observation = observed_window(rejected, INITIAL);
-            observation.metadata.app_name = Some("Rejected".into());
-            observation.metadata.bundle_id = Some("test.rejected".into());
+            observation.is_root = Some(false);
             acquire_observed_window(&harness.server, observation, Rc::new(windows.clone()));
             harness.deliver_notifications();
             harness.step();
@@ -271,7 +307,7 @@ async fn shutdown_restores_oversized_window_at_monitor_origin() {
             admit(&mut harness, id, Rc::new(windows.clone())).await;
             assert_eq!(
                 harness.latest.windows[&id].display_mode,
-                DisplayMode::Tiling
+                Some(DisplayMode::Tiling)
             );
 
             harness.shutdown();

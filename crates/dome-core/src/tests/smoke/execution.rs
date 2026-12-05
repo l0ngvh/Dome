@@ -391,7 +391,7 @@ pub(super) fn apply_op(
     true
 }
 
-/// Records the op sequence a seed generates, ignoring whether it panics.
+/// When the smoke run panics, the returned list holds the operations generated before the panic.
 pub(super) fn record_ops(
     seed: u64,
     ops_per_run: usize,
@@ -424,7 +424,8 @@ pub(super) fn replay_without_capture(ops: &[RecordedOp], make_dome: impl FnOnce(
         producer_id: usize::MAX,
     }];
     for op in ops {
-        // Reduction can remove a producer while retaining its consumers.
+        // Replay ignores failures, because reduction can remove a producer while
+        // keeping the operations that consume it.
         let _ = apply_op(&mut dome, op, &mut windows, &mut monitors);
     }
 }

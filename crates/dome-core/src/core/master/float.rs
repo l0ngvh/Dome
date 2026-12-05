@@ -36,7 +36,8 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
     ) {
         match focused {
             FocusedChild::Tiling(Child::Window(id)) => {
-                // Read before the detach, whose layout pass can scroll the pane.
+                // The border box must be read while the window is still tiled,
+                // because detaching it can scroll the pane and move the box.
                 let border_box = self.tile_border_box(hub, ws_id, id);
                 self.detach_tiling_window(hub, ws_id, id);
                 let floats = &mut self.workspaces.get_mut(&ws_id).unwrap().float_windows;

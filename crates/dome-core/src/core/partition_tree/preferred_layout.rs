@@ -1,10 +1,8 @@
-//! Materializes the preferred layout onto the live tiling tree as windows
-//! arrive.
+//! Keeps the live tiling tree of a partition-tree workspace close to the
+//! preferred layout from `layout.lua` as windows arrive.
 //!
-//! A preferred layout is a tree of slots. Each leaf is a tiling slot of the
-//! workspace that the layout belongs to. A window that holds a leaf positions
-//! later windows only while it tiles on that workspace. A container slot is held
-//! once a live container materializes it.
+//! A preferred layout applies only to windows that tile on the workspace the
+//! layout belongs to.
 
 use std::cmp::Ordering;
 
@@ -29,7 +27,8 @@ pub(crate) enum TreeLayoutNode {
     },
 }
 
-/// A matcher's keys never collide with `split` or `children`.
+/// Window matcher keys never include `split` or `children`, so a matcher table cannot be
+/// mistaken for a container.
 impl FromLuaValue for TreeLayoutNode {
     fn from_lua_value(value: &mlua::Value, cx: &mut LoadContext) -> mlua::Result<Self> {
         let table = as_table(
@@ -72,16 +71,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         self.build_preferred_layout_subtree(hub, ws_id, tree, None, slots)
     }
 
-    /// The live tree grows toward the preferred layout one matched window at a time. A new
-    /// window joins the part of the layout that other windows already hold, at the place the
-    /// layout gives `slot_id`:
-    ///
-    /// - When a held container slot contains `slot_id`, the window joins that container, or a
-    ///   new sub-container inside it, in layout order.
-    /// - When the held part sits in another subtree, the held part and the window become the
-    ///   two children of a new container, at the lowest common ancestor of `slot_id` and the
-    ///   held part.
-    /// - When no slot in the workspace is held, the spawn direction places the window.
     pub(super) fn attach_window_to_slot(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -152,9 +141,8 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
             .map(|root| self.live_layout_node(hub, root))
     }
 
-    /// The first slot in a preorder walk of the preferred layout that a live window or
-    /// container of the workspace holds. When no window has moved or come back since the
-    /// layout placed it, every other such slot is below this one.
+    /// When no window has moved or come back since the layout placed it, every other held slot
+    /// of the workspace is below the returned slot.
     fn held_preferred_root(&self, hub: &HubAccess<U>, ws_id: WorkspaceId) -> Option<PreferredSlot> {
         let mut stack: Vec<PreferredSlot> = self
             .workspaces
@@ -189,8 +177,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         None
     }
 
-    /// The live window or container that holds `slot`, or `None` when the slot is free or its
-    /// window does not tile on the slot's workspace.
     fn child_of_preferred_slot(&self, hub: &HubAccess<U>, slot: PreferredSlot) -> Option<Child> {
         match slot {
             PreferredSlot::Window(id) => {
@@ -206,8 +192,6 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         }
     }
 
-    /// `ordering` tells whether the new window's slot comes before or after the
-    /// anchor's slot among the children of `lca`.
     fn materialize_container_slot(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -227,8 +211,8 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         self.hold_container_slot(lca, container_id);
     }
 
-    /// Called when the lowest common ancestor of the inserted window and the held preferred
-    /// root is not yet a live container.
+    /// The lowest common ancestor slot of `slot_id` and `root_slot` must not have a live
+    /// container yet.
     fn attach_window_to_free_ancestor(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -302,7 +286,7 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
             let Some(step) = steps.pop() else { break };
             match step {
                 Step::Visit(Child::Window(wid)) => {
-                    let matcher = hub.windows.get(wid).metadata.to_window_matcher();
+                    let matcher = hub.windows.get(wid).require_metadata().to_window_matcher();
                     built.push(TreeLayoutNode::Leaf(matcher));
                 }
                 Step::Visit(Child::Container(cid)) => {
@@ -492,7 +476,7 @@ impl std::fmt::Display for PreferredContainerSlotId {
     }
 }
 
-/// A container slot in the preferred layout tree.
+/// At most one live container holds a preferred container slot at a time.
 #[derive(Debug, Clone)]
 pub(super) struct PreferredContainerSlot {
     split: Option<SplitMode>,

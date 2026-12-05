@@ -52,8 +52,8 @@ impl Drop for DcGuard {
 struct FontGuard {
     hdc: HDC,
     hfont: HFONT,
-    // SelectObject(hdc, prev) must run before DeleteObject(hfont). Deleting
-    // an HFONT still selected into a DC silently fails and leaks the handle.
+    // Windows silently fails to delete an HFONT that is still selected into a
+    // device context, which leaks the handle.
     prev: windows::Win32::Graphics::Gdi::HGDIOBJ,
 }
 

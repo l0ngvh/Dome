@@ -17,9 +17,6 @@ impl LoadContext {
         self.field_or_else(table, key, T::default)
     }
 
-    /// Missing fields take the default silently. A field that cannot be read
-    /// or converted logs a warning with its path and takes the default rather
-    /// than failing the load.
     pub(crate) fn field_or_else<T: FromLuaValue>(
         &mut self,
         table: &mlua::Table,
@@ -57,8 +54,6 @@ impl LoadContext {
         self.path.pop();
     }
 
-    /// Converts `value` as if it sat at `key`, for a caller that already holds
-    /// the value.
     pub(super) fn read<T: FromLuaValue>(
         &mut self,
         key: &str,
@@ -82,8 +77,6 @@ impl LoadContext {
         out
     }
 
-    /// A collection has no slot worth filling with a default, so a bad entry
-    /// leaves the collection instead.
     pub(in crate::config) fn warn_dropped(&self, detail: &str) {
         tracing::warn!(
             field = %self.field_path(),
@@ -105,16 +98,14 @@ impl LoadContext {
 /// otherwise recurse until the stack runs out.
 const MAX_DEPTH: usize = 64;
 
-/// Conservative safe-integer limit, 2^53 - 1. Above this range, f64 can no
-/// longer distinguish every pair of adjacent integers.
+/// Above this value, an f64 cannot hold every integer exactly.
 const MAX_WHOLE_NUMBER: f64 = 9_007_199_254_740_991.0;
 
 pub(crate) trait FromLuaValue: Sized {
     fn from_lua_value(value: &mlua::Value, cx: &mut LoadContext) -> mlua::Result<Self>;
 }
 
-/// A Lua table holds a list part and a named part at once. A field reads only
-/// one part, so the warning names the entries the field ignores.
+/// One Lua table can hold list entries and named fields at the same time.
 pub(crate) fn warn_if_shape_mismatched(table: &mlua::Table, wanted: Shape, cx: &LoadContext) {
     let sequence = table.raw_len();
     let total = table.pairs::<mlua::Value, mlua::Value>().flatten().count();

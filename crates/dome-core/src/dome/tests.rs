@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use tokio::time::Instant;
 
-use crate::action::{Action, FocusTarget};
+use crate::action::{Action, FocusTarget, ToggleTarget};
 use crate::test_harness::{TestEffects as HarnessEffects, TestOwner as HarnessOwner};
 use crate::tests::fixtures::configuration::config_source;
 use crate::tests::fixtures::test_dome::TestMetadata;
 use crate::{
     CompositorCommand, CoreHandle, FractionalLength, Logical, MonitorHandle, PixelRect,
-    ReportedMonitor, UnitKind, WindowHandle,
+    ReportedMonitor, SnapshotSizeLimits, UnitKind, WindowHandle, WindowSnapshot,
 };
 
 fn shared_owner<U: UnitKind>(
@@ -36,8 +36,6 @@ fn shared_owner<U: UnitKind>(
     .unwrap()
 }
 
-/// Take the next publication a subscription already holds, or `None` once it
-/// has ended. The second poll crosses the subscription's batch boundary.
 fn received<S: Stream + Unpin>(subscription: &mut S) -> Option<S::Item> {
     subscription
         .next()
@@ -63,14 +61,251 @@ fn insert<U: UnitKind>(handle: &CoreHandle<U>, id: isize, title: &str) -> Window
     let window = WindowHandle::new(id);
     handle.insert_window(
         window,
-        Box::new(TestMetadata {
-            title: Some(title.into()),
-            process: None,
-        }),
+        WindowSnapshot {
+            metadata: Box::new(TestMetadata {
+                title: Some(title.into()),
+                process: None,
+                ..Default::default()
+            }),
+            is_fullscreen: false,
+            limits: SnapshotSizeLimits::default(),
+        },
         PixelRect::new(0, 0, 100, 80),
-        false,
     );
     window
+}
+
+#[test]
+fn detected_hook_float_applies_through_core_handle() {
+    let mut owner = shared_owner::<Logical>(
+        "return { on_window_detected = function(window) window.float() end }",
+        Rc::default(),
+    );
+    let handle = owner.handle();
+    let now = Instant::now();
+    owner.step(now);
+    let window = insert(&handle, 1, "hooked");
+    handle.set_focus(window);
+    let update = owner.step(now);
+    assert_eq!(
+        update.state.windows[&window].display_mode,
+        Some(crate::DisplayMode::Float),
+        "on_window_detected float() should produce a floating window"
+    );
+    owner.stop(now);
+}
+
+#[test]
+fn queued_window_operations_finish_before_detected_hook_starts() {
+    use crate::tests::fixtures::TestDome;
+
+    let mut dome =
+        TestDome::new("return { on_window_detected = function(window) window.float() end }");
+    let target = dome.reserve_window_handle("target");
+    dome.track_window(target, "target");
+    dome.focus(target);
+    assert_eq!(
+        dome.publish(dome.now()).state.selected_window,
+        Some(target),
+        "the pending window must be selected before its detection operation"
+    );
+
+    dome.complete_window_attributes(target, "target", false);
+    dome.run_action(Action::Toggle {
+        target: ToggleTarget::Float,
+    });
+    let update = dome.publish(dome.now());
+    assert_eq!(
+        update.state.windows[&target].display_mode,
+        Some(crate::DisplayMode::Float),
+        "detection tiles, queued toggle_float floats, then the hook's first float() is a no-op"
+    );
+}
+
+#[test]
+fn changed_hook_runs_overlap_across_real_execute_awaits() {
+    use crate::tests::fixtures::{TestDome, window};
+
+    let mut dome = TestDome::new(
+        r#"local saved_actions
+return {
+    keymaps = { main = { x = function(actions) saved_actions = actions end } },
+    on_window_state_changed = function(window)
+        saved_actions.execute('held'):await()
+        if window.title == 'first' then
+            window.float()
+        elseif window.title == 'second' then
+            window.fullscreen()
+        end
+    end,
+}"#,
+    );
+    let target = dome.open_hooked_focused(window("initial"));
+    dome.press("main", "x");
+    dome.publish(dome.now());
+
+    let release_first = dome.hold_execute();
+    let release_second = dome.hold_execute();
+    dome.set_title(target, "first");
+    dome.set_title(target, "second");
+    let suspended = dome.publish(dome.now());
+    assert_eq!(dome.effects().borrow().executed, ["held", "held"]);
+    assert_eq!(
+        suspended.state.windows[&target].display_mode,
+        Some(crate::DisplayMode::Tiling),
+        "both runs reached await without either run serializing the other"
+    );
+
+    release_second
+        .send(Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }))
+        .unwrap();
+    assert_eq!(
+        dome.publish(dome.now()).state.windows[&target].display_mode,
+        Some(crate::DisplayMode::Fullscreen),
+        "the later trigger can resume before the earlier trigger"
+    );
+
+    release_first
+        .send(Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }))
+        .unwrap();
+    assert_eq!(
+        dome.publish(dome.now()).state.windows[&target].display_mode,
+        Some(crate::DisplayMode::Float),
+        "the earlier trigger remains independently resumable"
+    );
+}
+
+#[test]
+fn stop_cancels_a_hook_held_at_execute_await() {
+    let effects = Rc::new(RefCell::new(HarnessEffects::default()));
+    let mut owner = shared_owner::<Logical>(
+        r#"local saved_actions
+return {
+    keymaps = { main = { x = function(actions) saved_actions = actions end } },
+    on_window_detected = function(window)
+        saved_actions.execute('held'):await()
+        window.float()
+    end,
+}"#,
+        effects.clone(),
+    );
+    let handle = owner.handle();
+    let now = Instant::now();
+    owner.step(now);
+    handle.run_binding("main".into(), "x".parse().unwrap());
+    owner.step(now);
+
+    let release = effects.borrow_mut().hold_execute();
+    insert(&handle, 1, "held");
+    owner.step(now);
+    assert_eq!(effects.borrow().executed, ["held"]);
+
+    owner.stop(now);
+    drop(owner);
+    assert!(
+        release
+            .send(Ok(std::process::Output {
+                status: std::process::ExitStatus::default(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }))
+            .is_err(),
+        "clearing Core's task set must drop the held execute receiver"
+    );
+}
+
+#[test]
+fn reload_leaves_windows_alone_and_suspended_hooks_on_their_original_vm() {
+    use crate::tests::fixtures::{TestDome, window};
+
+    let mut dome = TestDome::new(
+        r#"local saved_actions
+return {
+    keymaps = { main = { x = function(actions) saved_actions = actions end } },
+    on_window_detected = function(window)
+        if window.title == 'held' then
+            saved_actions.execute('held'):await()
+            window.float()
+        end
+    end,
+}"#,
+    );
+    let existing = dome.open_hooked_focused(window("existing"));
+    dome.press("main", "x");
+    dome.publish(dome.now());
+
+    let release = dome.hold_execute();
+    let held = dome.open(window("held"));
+    dome.publish(dome.now());
+    assert_eq!(dome.effects().borrow().executed, ["held"]);
+
+    assert!(
+        dome.reload("return { on_window_detected = function(window) window.fullscreen() end }",)
+    );
+    let after_reload = dome.publish(dome.now());
+    assert_eq!(
+        after_reload.state.windows[&existing].display_mode,
+        Some(crate::DisplayMode::Tiling),
+        "reload does not run a hook for an existing window"
+    );
+    assert_eq!(
+        after_reload.state.windows[&held].display_mode,
+        Some(crate::DisplayMode::Tiling),
+        "the suspended old hook has not resumed"
+    );
+
+    release
+        .send(Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }))
+        .unwrap();
+    assert_eq!(
+        dome.publish(dome.now()).state.windows[&held].display_mode,
+        Some(crate::DisplayMode::Float),
+        "the suspended hook resumes with its old function and VM"
+    );
+
+    let later = dome.open_hooked_focused(window("later"));
+    assert_eq!(
+        dome.publish(dome.now()).state.windows[&later].display_mode,
+        Some(crate::DisplayMode::Fullscreen),
+        "only later detections use the reloaded hook"
+    );
+}
+
+#[test]
+fn one_hook_failure_does_not_prevent_another_run() {
+    use crate::tests::fixtures::{TestDome, window};
+
+    let mut dome = TestDome::new(
+        r#"return { on_window_detected = function(window)
+    if window.title == 'broken' then error('deliberate test failure') end
+    window.float()
+end }"#,
+    );
+    let broken = dome.open(window("broken"));
+    let healthy = dome.open(window("healthy"));
+    let update = dome.publish(dome.now());
+    assert_eq!(
+        update.state.windows[&broken].display_mode,
+        Some(crate::DisplayMode::Tiling),
+        "the failed run keeps the completed default"
+    );
+    assert_eq!(
+        update.state.windows[&healthy].display_mode,
+        Some(crate::DisplayMode::Float),
+        "the failed run does not prevent another task from completing"
+    );
 }
 
 #[test]
@@ -225,7 +460,7 @@ fn physical_movement_restores_before_fullscreen_and_constraints() {
     assert!(!update.state.windows[&window].minimized);
     assert_eq!(
         update.state.windows[&window].display_mode,
-        crate::DisplayMode::Fullscreen
+        Some(crate::DisplayMode::Fullscreen)
     );
     let Some(rectangle) = update
         .state
@@ -248,7 +483,7 @@ fn physical_movement_restores_before_fullscreen_and_constraints() {
     let update = owner.step(now);
     assert_eq!(
         update.state.windows[&window].display_mode,
-        crate::DisplayMode::Tiling
+        Some(crate::DisplayMode::Tiling)
     );
     owner.stop(now);
 }
@@ -378,7 +613,7 @@ fn subscriptions_receive_independent_state_and_commands() {
     for update in [&compositor, &desktop_shell_update, &ipc_update] {
         assert_eq!(
             update.state.windows[&window].display_mode,
-            crate::DisplayMode::Tiling
+            Some(crate::DisplayMode::Tiling)
         );
         assert_eq!(update.state.windows[&window].metadata.title(), Some("a"));
         assert_eq!(update.commands, [CompositorCommand::Close(window)]);
@@ -490,8 +725,9 @@ fn sequential_binding_completes_without_yielding_at_execute() {
     );
     let a = dome.open_focused(window("A"));
     let b = dome.open_focused(window("B"));
+    // The focus-adoption guard expires during this wait, so B stays selected
+    // with no guard active when the binding runs.
     dome.advance_time(std::time::Duration::from_millis(500));
-    // B is selected. No focus-adoption guard is active.
     dome.publish(dome.now());
 
     let _held_execute = dome.hold_execute();
@@ -507,13 +743,12 @@ fn sequential_binding_completes_without_yielding_at_execute() {
 
     dome.press("main", "x");
     let result = dome.publish(dome.now());
-    // The binding's a.close() closes B (the focused window at binding time).
+    // A binding acts on the window that had focus when the key was pressed, even after
+    // the callback moves focus to A.
     assert!(
         result.commands.contains(&CompositorCommand::Close(b)),
         "Close(B) from binding's a.close() while B is focused",
     );
-    // After the binding completes, the callback's queued focus(A) changes
-    // selection to A, then HandleAction(Close) closes A.
     assert!(
         result.commands.contains(&CompositorCommand::Close(a)),
         "Close(A) from callback's focus(A) then Action::Close",
@@ -715,7 +950,8 @@ fn completed_reload_installs_appearance_margins_settings_environment_and_binding
     assert_eq!(state.monitors[0].border_thickness, crate::Length::new(3));
     assert_eq!(dome.published_keymaps(), ["main y"]);
 
-    // Old binding is gone and the new binding runs after the completed reload.
+    // Only the config that the reload replaced binds `x`, so the `x` press
+    // must leave `executed` unchanged.
     dome.press("main", "x");
     dome.press("main", "y");
     dome.publish(dome.now());

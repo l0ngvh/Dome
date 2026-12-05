@@ -492,7 +492,7 @@ impl<U> PixelRect<U> {
     pub fn bottom(self) -> Coordinate<U> {
         self.y() + self.height()
     }
-    /// Rounding edges before deriving extents keeps adjacent rectangles aligned.
+    /// Rounding edges instead of sizes keeps adjacent rectangles aligned.
     pub fn from_dimension(dim: Dimension<U>) -> Self {
         Self::from_edges(
             dim.x.v.round() as i32,
@@ -607,7 +607,8 @@ impl ReservedArea {
         let area = work_area.to_dimension();
         let far_x = area.x + area.width;
         let far_y = area.y + area.height;
-        // A near edge stops at the far edge, so a collapsed area stays inside the work area.
+        // Insets larger than the area would otherwise move the near edge past the
+        // far edge and outside the work area.
         let left = (area.x + inset(self.left)).min(far_x);
         let top = (area.y + inset(self.top)).min(far_y);
         let right = far_x - inset(self.right);
@@ -636,10 +637,6 @@ pub(crate) fn pixels_from_lua_number(value: f64) -> mlua::Result<Length<Logical>
     Ok(Length::new(value as u32))
 }
 
-/// Converts layout-space coordinates to screen-absolute. Layout positions are relative to
-/// the workspace origin plus the viewport offset, so the monitor origin is what makes them
-/// absolute. The origin is added after rounding rather than before, which is exact because
-/// it is integral.
 pub(crate) fn translate<U>(
     dim: Dimension<U>,
     offset_x: FractionalOffset<U>,

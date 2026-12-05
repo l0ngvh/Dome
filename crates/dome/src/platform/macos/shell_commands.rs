@@ -118,8 +118,7 @@ fn start(
         }
         Err(_) => completion.source.cancel(),
     }
-    // The C context is borrowed, not retained. Cancellation owns the Box from
-    // this point. Activation is last because either handler can run immediately.
+    // The cancel handler can free `completion` as soon as the source is activated.
     let source_to_activate = completion.source.clone();
     let _context = Box::into_raw(completion);
     source_to_activate.activate();
@@ -162,8 +161,9 @@ fn signal_observer() -> Result<OwnedFd> {
 }
 
 extern "C" fn command_signal(context: *mut std::ffi::c_void) {
-    // Dispatch serializes a source's handlers, even on a concurrent target.
-    // Cancellation runs only after this handler returns.
+    // A mutable borrow is safe because dispatch never runs one source's handlers
+    // at the same time, even on a concurrent queue, and runs the cancel handler
+    // only after this handler returns.
     let completion = unsafe { &mut *context.cast::<CommandCompletion>() };
     let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
     let immediate = libc::timespec {
@@ -227,8 +227,9 @@ extern "C" fn command_signal(context: *mut std::ffi::c_void) {
 }
 
 extern "C" fn release_completion(context: *mut std::ffi::c_void) {
-    // The source is cancelled and no handler or kernel registration can still
-    // use the descriptor. This releases its sole retained reference as well.
+    // Freeing the completion is safe here because no event handler or kernel
+    // registration can use it after the source is cancelled. The drop also
+    // releases the completion's retained reference to the dispatch source.
     drop(unsafe { Box::from_raw(context.cast::<CommandCompletion>()) });
 }
 
@@ -299,8 +300,9 @@ fn spawn_disclaimed_sh(
     }
     let _guard = SpawnAttributesGuard(&mut attrs as *mut _);
 
-    // macOS pipe creation and its close-on-exec updates are separate syscalls.
-    // A concurrent spawn must not inherit another command's temporary writer.
+    // CLOEXEC_DEFAULT keeps every inherited descriptor out of the child. macOS
+    // creates a pipe and marks it close-on-exec in separate syscalls, so without
+    // the flag a concurrent spawn could inherit another command's pipe writer.
     let rc = unsafe {
         libc::posix_spawnattr_setflags(
             &mut attrs,
@@ -521,7 +523,8 @@ impl CapturedStream {
     fn drain(&mut self) {
         let Some(reader) = &self.reader else { return };
         let mut buffer = [0u8; 16384];
-        // Level-triggered readiness schedules the rest without monopolizing a worker.
+        // The bound keeps one busy pipe from holding a dispatch worker. The pipe's read
+        // filter is level-triggered, so unread output wakes the source again.
         for _ in 0..4 {
             let count =
                 unsafe { libc::read(reader.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };

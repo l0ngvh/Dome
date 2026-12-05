@@ -22,7 +22,7 @@ impl FromLuaValue for PaneConfig {
         let keyed = table.contains_key("display")? || table.contains_key("children")?;
         if !keyed {
             return Ok(PaneConfig {
-                display: PaneDisplay::Tiled,
+                display: PaneDisplay::Tiling,
                 children: Vec::from_lua_value(value, cx)?,
             });
         }
@@ -137,7 +137,7 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
 
     fn export_pane(hub: &HubAccess<U>, pane: &[WindowId]) -> Vec<WindowMatcher> {
         pane.iter()
-            .map(|&wid| hub.windows.get(wid).metadata.to_window_matcher())
+            .map(|&wid| hub.windows.get(wid).require_metadata().to_window_matcher())
             .collect()
     }
 }

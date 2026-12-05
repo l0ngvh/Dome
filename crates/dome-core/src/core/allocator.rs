@@ -7,8 +7,8 @@ pub(super) trait NodeId: Copy + Eq + std::hash::Hash {
 
 #[derive(Debug)]
 pub(super) struct Allocator<T: Node> {
-    /// Keyed by ID, not positional like a Vec, so IDs stay stable across deletions.
-    /// Keys are internal, so it uses FxHash rather than the default SipHash.
+    /// An ID stays valid after other nodes are deleted, which a position in a
+    /// `Vec` would not.
     storage: FxHashMap<T::Id, T>,
     next_id: usize,
 }
@@ -71,7 +71,7 @@ impl<T: std::fmt::Debug + Node> Allocator<T> {
         self.storage.contains_key(&id)
     }
 
-    /// Sorted so iteration order stays deterministic regardless of the map's hasher.
+    /// The order does not depend on the map's hasher.
     pub(super) fn sorted_ids(&self) -> Vec<T::Id> {
         let mut ids: Vec<T::Id> = self.storage.keys().copied().collect();
         ids.sort_by_key(|id| id.get());

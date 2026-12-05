@@ -186,8 +186,6 @@ impl<U: UnitKind> std::fmt::Debug for ObservationResult<U> {
     }
 }
 
-/// Known native minimization is hidden. Otherwise, missing or empty geometry and
-/// a topology without usable display rectangles leave placement unknown.
 pub(in crate::platform) fn classify_native_placement<U: UnitKind>(
     native_minimized: NativeMinimization,
     rectangle: Option<PixelRect<U>>,
@@ -241,10 +239,9 @@ pub(in crate::platform) fn translate_observation<U: UnitKind>(
         }
     }
 
-    // Hide-by-minimizing with hidden target: native minimization is expected success,
-    // not user-driven. Check before the blanket minimization gate.
     if hide_by_minimizing && matches!(placement_target, Some(PlacementTarget::Hidden { .. })) {
         match (native_minimized, visible_geometry) {
+            // A native minimization here comes from Dome's own hide request, not from the user.
             (NativeMinimization::Minimized, _) | (_, None) => {
                 return ObservationResult::AcceptHidden;
             }

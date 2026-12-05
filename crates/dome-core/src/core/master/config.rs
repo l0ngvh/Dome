@@ -11,8 +11,6 @@ pub(crate) struct MasterConfig {
     pub(crate) master_count: usize,
 }
 
-/// Yields no override rather than a default, so the caller decides where an
-/// absent or out-of-range ratio falls back to.
 pub(crate) fn read_master_ratio_override(table: &mlua::Table, cx: &mut LoadContext) -> Option<f64> {
     let ratio: Option<f64> = cx.field(table, "master_ratio");
     let ratio = ratio?;
@@ -29,8 +27,6 @@ pub(crate) fn read_master_ratio_override(table: &mlua::Table, cx: &mut LoadConte
     None
 }
 
-/// Yields no override rather than a default, so the caller decides where an
-/// absent or too-small count falls back to.
 pub(crate) fn read_master_count_override(
     table: &mlua::Table,
     cx: &mut LoadContext,

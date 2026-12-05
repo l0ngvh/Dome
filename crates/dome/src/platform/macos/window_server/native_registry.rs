@@ -104,9 +104,58 @@ impl NativeWindowServer {
         }
     }
 
+    pub(super) fn acquire_focused_window(
+        &self,
+        focused: &super::NativeFocusedWindow,
+        application: Rc<dyn WindowOperations>,
+    ) -> Option<WindowHandle> {
+        let id = WindowHandle::new(focused.cg_id as isize);
+        if self.records.borrow().contains_key(&id) {
+            return Some(id);
+        }
+        if !focused.valid
+            || focused.pid as u32 == std::process::id()
+            || self.state.borrow().apps.get(&focused.pid) != Some(&true)
+        {
+            return None;
+        }
+        let first_sight_border_box =
+            focused
+                .position
+                .zip(focused.size)
+                .map(|((x, y), (width, height))| {
+                    dome_core::PixelRect::from_dimension(dome_core::Dimension::new(
+                        x, y, width, height,
+                    ))
+                });
+        self.clear_retained_focus();
+        self.install_record(id, focused.pid, application);
+        self.emit(WindowNotification::Tracked(super::TrackObservation {
+            id,
+            pid: focused.pid,
+            first_sight_border_box,
+            title: focused.title.clone(),
+        }));
+        Some(id)
+    }
+
+    pub(super) fn observe_inventory_attributes(&self, app: &AppObservation) {
+        let mut observations = HashMap::new();
+        for window in app.listed.iter().chain(app.requested.values()) {
+            if window.pid == app.pid {
+                observations
+                    .entry(window.id)
+                    .or_insert_with(|| window.clone());
+            }
+        }
+        for window in observations.into_values() {
+            self.emit_attributes_ready(window);
+        }
+    }
+
     fn acquire_window(&self, window: WindowObservation, application: Rc<dyn WindowOperations>) {
         if !self.records.borrow().contains_key(&window.id) {
-            tracing::trace!(window_handle = %window.id, process_id = window.pid, valid = window.valid, minimized = ?window.minimized, native_fullscreen = ?window.native_fullscreen, observed_rectangle = ?window.rect, role = ?window.role, subrole = ?window.subrole, has_title = window.metadata.title.is_some(), is_root = window.is_root, position_settable = window.position_settable, size_settable = window.size_settable, main_settable = window.main_settable, application_visible = ?self.state.borrow().apps.get(&window.pid), "Native discovery candidate");
+            tracing::trace!(window_handle = %window.id, process_id = window.pid, valid = window.valid, minimized = ?window.minimized, native_fullscreen = ?window.native_fullscreen, observed_rectangle = ?window.rect, role = ?window.role, subrole = ?window.subrole, has_title = window.metadata.title.is_some(), is_root = ?window.is_root, position_settable = ?window.position_settable, size_settable = ?window.size_settable, main_settable = ?window.main_settable, application_visible = ?self.state.borrow().apps.get(&window.pid), "Native discovery candidate");
         }
         if !window.valid
             || window.pid as u32 == std::process::id()
@@ -114,19 +163,46 @@ impl NativeWindowServer {
         {
             return;
         }
-        let Some(_rect) = window.rect.filter(|rect| !rect.is_empty()) else {
-            tracing::trace!(window_handle = %window.id, process_id = window.pid, reason = "empty_or_missing_rectangle", "Native discovery candidate rejected");
-            return;
-        };
+        match window.minimized {
+            super::AttributeOutcome::Value(true) => return,
+            super::AttributeOutcome::MessagingFailure => return,
+            super::AttributeOutcome::Value(false) | super::AttributeOutcome::ReportedAbsent => {}
+        }
         match self.process_id(window.id) {
             Some(process_id) if process_id != window.pid => return,
             Some(_) => {}
             None => {
                 self.install_record(window.id, window.pid, application);
+                let track = super::TrackObservation {
+                    id: window.id,
+                    pid: window.pid,
+                    first_sight_border_box: window.rect.filter(|rect| !rect.is_empty()),
+                    title: window.metadata.title.clone(),
+                };
+                self.emit(WindowNotification::Tracked(track));
                 tracing::debug!(window_handle = %window.id, process_id = window.pid, observed_rectangle = ?window.rect, "Native discovery candidate accepted");
             }
         }
-        self.emit(WindowNotification::Acquired(window));
+        self.apply_retained_focus(window.id);
+        self.emit_attributes_ready(window);
+    }
+
+    fn emit_attributes_ready(&self, window: WindowObservation) {
+        if !window.attributes_ready() {
+            return;
+        }
+        let should_emit = self
+            .records
+            .borrow()
+            .get(&window.id)
+            .is_some_and(|record| record.process_id == window.pid && !record.attributes_ready);
+        if !should_emit {
+            return;
+        }
+        if let Some(record) = self.records.borrow_mut().get_mut(&window.id) {
+            record.attributes_ready = true;
+        }
+        self.emit(WindowNotification::AttributesReady(window));
     }
 
     fn retire_absent_records(&self, cg_windows: &HashMap<CGWindowID, i32>) {
@@ -171,9 +247,10 @@ impl NativeWindowServer {
             .filter_map(|(&id, record)| (record.process_id == pid).then_some(id))
             .collect::<Vec<_>>();
         for id in ids {
+            self.clear_retained_focus_for_window(id);
             self.retire_window(id.get() as CGWindowID);
         }
-        self.state.borrow_mut().observed_pids.remove(&pid);
+        self.clear_retained_focus_for_process(pid);
     }
 
     pub(super) fn eligible(&self, native_id: CGWindowID, pid: i32) -> bool {
@@ -186,11 +263,11 @@ impl NativeWindowServer {
     }
 
     pub(super) fn accept_focus(&self, window: &super::NativeFocusedWindow) -> Option<WindowHandle> {
-        let eligible = self.eligible(window.cg_id, window.pid);
-        tracing::trace!(window_handle = %WindowHandle::new(window.cg_id as isize), process_id = window.pid, minimized = window.minimized, eligible, "Native focus eligibility evaluated");
+        let eligible = window.valid && self.eligible(window.cg_id, window.pid);
+        tracing::trace!(window_handle = %WindowHandle::new(window.cg_id as isize), process_id = window.pid, minimized = ?window.minimized, valid = window.valid, eligible, "Native focus eligibility evaluated");
         if !eligible {
             tracing::debug!(window_handle = %WindowHandle::new(window.cg_id as isize), process_id = window.pid,
-                reason = "application_hidden_or_identity_retired", "Completed focus observation rejected");
+                reason = "invalid_element_application_hidden_or_identity_retired", "Completed focus observation rejected");
         }
         eligible.then_some(WindowHandle::new(window.cg_id as isize))
     }
@@ -250,6 +327,7 @@ impl NativeWindowServer {
 
     fn retire_window(&self, native_id: CGWindowID) {
         let handle = WindowHandle::new(native_id as isize);
+        self.clear_retained_focus_for_window(handle);
         let record = self.records.borrow_mut().remove(&handle);
         if let Some(record) = &record {
             tracing::debug!(window_handle = %handle, process_id = record.process_id, "Native window identity retired");
@@ -465,6 +543,341 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn focused_acquisition_tracks_without_inventory_completion() {
+        use crate::platform::macos::window_server::{
+            AttributeOutcome, NativeFocusedWindow, SimulatedWindowServer,
+        };
+        use dome_core::{FractionalCoordinate, FractionalLength};
+        let id = WindowHandle::new(41);
+        let (server, mut notifications) = server();
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        let focused = NativeFocusedWindow {
+            cg_id: 41,
+            minimized: AttributeOutcome::Value(false),
+            pid: -41,
+            valid: true,
+            title: Some("Focused document".into()),
+            is_native_fullscreen: None,
+            position: Some((
+                FractionalCoordinate::new(10.0),
+                FractionalCoordinate::new(20.0),
+            )),
+            size: Some((FractionalLength::new(300.0), FractionalLength::new(200.0))),
+        };
+
+        assert_eq!(
+            server.acquire_focused_window(&focused, Rc::new(windows)),
+            Some(id)
+        );
+        assert!(server.contains_window(id));
+        assert!(
+            matches!(notifications.try_recv(), Ok(WindowNotification::Tracked(window)) if window.id == id && window.first_sight_border_box == Some(rectangle))
+        );
+        assert!(notifications.try_recv().is_err());
+        assert_eq!(server.accept_focus(&focused), Some(id));
+
+        let mut invalid_focused = focused;
+        invalid_focused.valid = false;
+        assert_eq!(server.accept_focus(&invalid_focused), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retained_focus_is_forwarded_when_natural_acquisition_resolves_the_gate() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let id = WindowHandle::new(41);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        server.retain_focus(
+            id,
+            -41,
+            dome_core::core_handle::FocusTrace::new("inconclusive_minimized_read", Some(41)),
+        );
+        let mut incomplete = observed_window(41, -41, "Document");
+        incomplete.minimized =
+            crate::platform::macos::window_server::AttributeOutcome::MessagingFailure;
+
+        server.acquire_window(
+            translate_observation(id, incomplete),
+            Rc::new(windows.clone()),
+        );
+        assert!(!server.contains_window(id));
+        assert!(notifications.try_recv().is_err());
+
+        server.acquire_window(
+            translate_observation(id, observed_window(41, -41, "Document")),
+            Rc::new(windows.clone()),
+        );
+
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Focus {
+                id: focused,
+                minimized: false,
+                ..
+            }) if focused == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == id
+        ));
+        assert!(server.retained_focus.borrow().is_none());
+        assert!(
+            windows
+                .take_submissions()
+                .iter()
+                .all(|(_, operation)| *operation != "focus")
+        );
+
+        server.retain_focus(
+            id,
+            -41,
+            dome_core::core_handle::FocusTrace::new("retired_before_acquisition", Some(41)),
+        );
+        server.retire_window(41);
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::WindowRemoved(removed)) if removed == id
+        ));
+        assert!(server.retained_focus.borrow().is_none());
+
+        server.acquire_window(
+            translate_observation(id, observed_window(41, -41, "Document")),
+            Rc::new(SimulatedWindowServer::new(&[(id, rectangle)])),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == id
+        ));
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[test]
+    fn admission_does_not_submit_native_focus() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let id = WindowHandle::new(41);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        server.retain_focus(
+            id,
+            -41,
+            dome_core::core_handle::FocusTrace::new("retained_focus", Some((-41_i32) as u32)),
+        );
+
+        server.acquire_window(
+            translate_observation(id, observed_window(41, -41, "Document")),
+            Rc::new(windows.clone()),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Focus { id: focused, .. }) if focused == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == id
+        ));
+        assert!(
+            windows
+                .take_submissions()
+                .iter()
+                .all(|(_, operation)| *operation != "focus")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_retained_focus_supersedes_an_older_window() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let older = WindowHandle::new(41);
+        let newer = WindowHandle::new(42);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[(older, rectangle), (newer, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        server.retain_focus(
+            older,
+            -41,
+            dome_core::core_handle::FocusTrace::new("older_inconclusive_focus", Some(41)),
+        );
+        server.retain_focus(
+            newer,
+            -41,
+            dome_core::core_handle::FocusTrace::new("newer_inconclusive_focus", Some(42)),
+        );
+
+        server.acquire_window(
+            translate_observation(older, observed_window(41, -41, "Older")),
+            Rc::new(windows.clone()),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == older
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == older
+        ));
+        assert!(notifications.try_recv().is_err());
+
+        server.acquire_window(
+            translate_observation(newer, observed_window(42, -41, "Newer")),
+            Rc::new(windows),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == newer
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Focus { id, .. }) if id == newer
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == newer
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confirmed_minimized_window_is_admitted_after_a_later_restore_observation() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let id = WindowHandle::new(41);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        let mut minimized = observed_window(41, -41, "Document");
+        minimized.minimized = crate::platform::macos::window_server::AttributeOutcome::Value(true);
+
+        server.acquire_window(
+            translate_observation(id, minimized),
+            Rc::new(windows.clone()),
+        );
+        assert!(!server.contains_window(id));
+        assert!(notifications.try_recv().is_err());
+
+        server.acquire_window(
+            translate_observation(id, observed_window(41, -41, "Document")),
+            Rc::new(windows),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == id
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == id
+        ));
+        assert!(server.contains_window(id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn minimized_inventory_preserves_an_unrelated_retained_focus() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let focused = WindowHandle::new(41);
+        let minimized = WindowHandle::new(42);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[
+            (focused, rectangle),
+            (minimized, PixelRect::new(20, 30, 300, 200)),
+        ]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        let trace = dome_core::core_handle::FocusTrace::new(
+            "inconclusive_minimized_read",
+            Some((-41_i32) as u32),
+        );
+        server.retain_focus(focused, -41, trace);
+
+        let mut minimized_observation = observed_window(42, -41, "Minimized");
+        minimized_observation.minimized =
+            crate::platform::macos::window_server::AttributeOutcome::Value(true);
+        server.acquire_window(
+            translate_observation(minimized, minimized_observation),
+            Rc::new(windows.clone()),
+        );
+        assert!(notifications.try_recv().is_err());
+
+        server.acquire_window(
+            translate_observation(focused, observed_window(41, -41, "Focused")),
+            Rc::new(windows),
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == focused
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Focus { id, .. }) if id == focused
+        ));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == focused
+        ));
+        assert!(server.retained_focus.borrow().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inventory_completion_is_emitted_once_after_initial_role_read_failure() {
+        use crate::platform::macos::window_server::SimulatedWindowServer;
+        let id = WindowHandle::new(41);
+        let rectangle = PixelRect::new(10, 20, 300, 200);
+        let (server, mut notifications) = server();
+        let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
+        server.state.borrow_mut().apps.insert(-41, true);
+        let mut incomplete = translate_observation(id, observed_window(41, -41, "Document"));
+        incomplete.role = crate::platform::macos::window_server::AttributeOutcome::MessagingFailure;
+        incomplete.subrole =
+            crate::platform::macos::window_server::AttributeOutcome::ReportedAbsent;
+        incomplete.metadata.role = None;
+        incomplete.metadata.subrole = Some(dome_core::AttributeValue::Absent);
+        server.acquire_window(incomplete, Rc::new(windows.clone()));
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::Tracked(window)) if window.id == id
+        ));
+        assert!(notifications.try_recv().is_err());
+
+        let mut complete = translate_observation(id, observed_window(41, -41, "Document"));
+        complete.subrole = crate::platform::macos::window_server::AttributeOutcome::ReportedAbsent;
+        complete.metadata.subrole = Some(dome_core::AttributeValue::Absent);
+        let inventory = AppObservation::new(
+            -41,
+            vec![complete.clone()],
+            HashMap::from([(id, complete.clone())]),
+            [id].into(),
+            tokio::time::Instant::now(),
+        );
+        server.observe_inventory_attributes(&inventory);
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window))
+                if window.id == id
+                    && window.metadata.role
+                        == Some(dome_core::AttributeValue::Value("AXWindow".into()))
+                    && window.metadata.subrole == Some(dome_core::AttributeValue::Absent)
+        ));
+        server.observe_inventory_attributes(&inventory);
+        server.acquire_window(complete, Rc::new(windows));
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn acquisition_uses_supplied_application_for_reads_and_close() {
         use crate::platform::macos::window_server::SimulatedWindowServer;
         let id = WindowHandle::new(41);
@@ -475,11 +888,12 @@ mod tests {
         acquire(&server, 41, &supplied);
         acquire(&server, 41, &other);
         assert!(
-            matches!(notifications.try_recv(), Ok(WindowNotification::Acquired(window)) if window.id == id)
+            matches!(notifications.try_recv(), Ok(WindowNotification::Tracked(window)) if window.id == id)
         );
-        assert!(
-            matches!(notifications.try_recv(), Ok(WindowNotification::Acquired(window)) if window.id == id)
-        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(WindowNotification::AttributesReady(window)) if window.id == id
+        ));
         assert!(notifications.try_recv().is_err());
         server.state.borrow_mut().apps.insert(-42, true);
         server.acquire_window(
@@ -504,6 +918,7 @@ mod tests {
         let windows = SimulatedWindowServer::new(&[(id, PixelRect::new(9000, 9000, 300, 200))]);
         windows.set_title(id, Some("Offscreen".into()));
         acquire(&server, 41, &windows);
+        notifications.try_recv().unwrap();
         notifications.try_recv().unwrap();
         server
             .reconcile_current_windows(HashMap::from([(-41, true)]), Ok(HashMap::from([(41, -41)])))
@@ -532,14 +947,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn acquisition_rejects_missing_native_prerequisites_then_accepts_valid_observation() {
         use crate::platform::macos::window_server::SimulatedWindowServer;
-        for missing in [
-            "valid",
-            "own_pid",
-            "visible",
-            "application",
-            "geometry",
-            "nonempty",
-        ] {
+        for missing in ["valid", "own_pid", "visible", "application"] {
             let id = WindowHandle::new(41);
             let (server, mut notifications) = server();
             let windows = SimulatedWindowServer::new(&[(id, PixelRect::new(10, 20, 300, 200))]);
@@ -564,9 +972,13 @@ mod tests {
             assert!(server.read_title(id).await.is_none(), "{missing}");
             acquire(&server, 41, &windows);
             assert!(
-                matches!(notifications.try_recv(), Ok(WindowNotification::Acquired(window)) if window.id == id),
+                matches!(notifications.try_recv(), Ok(WindowNotification::Tracked(window)) if window.id == id),
                 "{missing}"
             );
+            assert!(matches!(
+                notifications.try_recv(),
+                Ok(WindowNotification::AttributesReady(window)) if window.id == id
+            ));
         }
     }
 

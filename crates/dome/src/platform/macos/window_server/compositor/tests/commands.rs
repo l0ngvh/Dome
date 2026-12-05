@@ -1,3 +1,4 @@
+use crate::platform::macos::window_server::AttributeOutcome;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -63,7 +64,7 @@ async fn close_and_restore_commands_change_native_state_before_observation_chang
                     harness.windows.minimize_externally(id);
                     harness.advance(Duration::from_millis(210));
                     let mut minimized = observed_window(id, AREA);
-                    minimized.minimized = Some(true);
+                    minimized.minimized = AttributeOutcome::Value(true);
                     harness.notification(inventory(minimized, harness.now()));
                     harness.step();
                     assert!(harness.latest.windows[&id].minimized);
@@ -134,7 +135,7 @@ async fn minimized_focus_discards_title_and_restoration_requires_geometry() {
             harness.advance(Duration::from_millis(230));
             harness.windows.minimize_externally(first);
             let mut minimized = observed_window(first, harness.windows.frame(first));
-            minimized.minimized = Some(true);
+            minimized.minimized = AttributeOutcome::Value(true);
             harness.notification(inventory(minimized, harness.now()));
             harness.step();
             assert!(harness.latest.windows[&first].minimized);
@@ -158,7 +159,7 @@ async fn minimized_focus_discards_title_and_restoration_requires_geometry() {
             assert!(harness.latest.windows[&first].minimized);
             assert_eq!(
                 harness.latest.windows[&first].metadata.title(),
-                Some("Document 41")
+                Some("discard while minimized")
             );
             assert_eq!(
                 harness.latest.windows[&second].metadata.title(),

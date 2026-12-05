@@ -1,8 +1,3 @@
-"""Flow Launcher plugin that lists Dome's minimized windows and restores one on selection.
-
-Shells out to the local `dome` CLI. Requires `dome.exe` on PATH.
-"""
-
 import json
 import shutil
 import subprocess

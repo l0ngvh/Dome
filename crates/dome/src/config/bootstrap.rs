@@ -31,14 +31,14 @@ fn bootstrap_default_path(path: &str) {
     write_editor_support(dir);
 }
 
-// dome.meta.lua is rewritten every launch to stay current with the binary. A
-// user-edited .luarc.json is left in place.
 fn write_editor_support(dir: &Path) {
     let meta = dir.join("dome.meta.lua");
+    // Rewritten on every launch so that its definitions match the running binary.
     if let Err(e) = std::fs::write(&meta, META_LUA) {
         tracing::warn!(path = %meta.display(), error = %e, "Could not write dome.meta.lua");
     }
     let luarc = dir.join(".luarc.json");
+    // The user may have edited an existing `.luarc.json`.
     if !luarc.exists()
         && let Err(e) = std::fs::write(&luarc, LUARC_JSON)
     {

@@ -39,9 +39,8 @@ impl Theme {
     }
 }
 
-/// Sets egui's built-in widget chrome to the Catppuccin palette for `flavor`.
-/// Dome-specific painted colours (borders, tab bars) come from
-/// `Theme::from_flavor` instead.
+/// This function leaves Dome's own painted colours, such as borders and tab bars,
+/// unchanged.
 pub(crate) fn apply_catppuccin(ctx: &egui::Context, flavor: Flavor) {
     let p = palette(flavor);
     let old = ctx.global_style().visuals.clone();
@@ -206,8 +205,8 @@ fn palette(flavor: Flavor) -> Palette {
 
 fn visuals_from(p: &Palette, old: Visuals) -> Visuals {
     let is_latte = *p == LATTE;
-    // Latte is light, so its drop shadow needs less alpha to read against a
-    // pale base. Darker flavours use the original 96-alpha value.
+    // Latte is the only light flavour, and a shadow on its pale base shows with
+    // far less alpha than on a dark base.
     let shadow_color = if is_latte {
         Color32::from_black_alpha(25)
     } else {

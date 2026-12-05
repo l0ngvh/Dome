@@ -16,8 +16,6 @@ pub(super) fn build_actions(
     lua: &mlua::Lua,
     target: Rc<dyn ActionTarget>,
 ) -> mlua::Result<mlua::Table> {
-    // Lua calls these actions during a poll, which carries no time, so each
-    // action reads the clock and passes the time to Core.
     let actions = lua.create_table()?;
     for (name, action) in NO_ARG {
         let target = target.clone();
@@ -27,6 +25,7 @@ pub(super) fn build_actions(
             lua.create_function(move |lua, ()| {
                 applied(
                     lua,
+                    // A Lua action runs inside a poll, and a poll supplies no timestamp.
                     target.handle_tiling_action(action.clone(), Instant::now()),
                 )
             })?,
@@ -122,19 +121,16 @@ impl mlua::IntoLua for CommandOutput {
     }
 }
 
-/// Every entry of [`NO_ARG`] and every action built from a name is a tiling
-/// operation.
 fn tiling_action(action: &Action) -> TilingAction {
     TilingAction::from_action(action).expect("Lua tiling verbs name tiling actions")
 }
 
-// The error names the config line that called the action.
 fn applied(lua: &mlua::Lua, result: anyhow::Result<()>) -> mlua::Result<()> {
     result.map_err(|error| super::caller_error(lua, &error.to_string()))
 }
 
-/// Each name must be its CLI command name with every hyphen replaced by an
-/// underscore.
+/// Each name must be its command-line command name with every hyphen replaced by
+/// an underscore.
 const NO_ARG: [(&str, Action); 28] = [
     (
         "focus_left",

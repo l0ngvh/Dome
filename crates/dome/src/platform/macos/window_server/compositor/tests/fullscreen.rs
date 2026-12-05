@@ -84,7 +84,7 @@ async fn running_fullscreen(source: &str) -> CompositorHarness {
     harness.step();
     assert_eq!(
         harness.latest.windows[&window_id()].display_mode,
-        DisplayMode::Fullscreen
+        Some(DisplayMode::Fullscreen)
     );
     assert_eq!(
         harness.windows.frame(window_id()),
@@ -114,7 +114,7 @@ async fn unexplained_settled_result_centers_natively_without_changing_core_inten
             );
             assert_eq!(
                 harness.latest.windows[&window_id()].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             harness.shutdown();
         })
@@ -170,7 +170,7 @@ async fn unchanged_publications_preserve_local_target_and_retry_budget() {
                 }
                 assert_eq!(
                     harness.latest.windows[&window_id()].display_mode,
-                    DisplayMode::Fullscreen
+                    Some(DisplayMode::Fullscreen)
                 );
                 harness.shutdown();
             }
@@ -218,7 +218,7 @@ async fn exhaustion_preserves_fullscreen_mode_and_allocation() {
             assert_eq!(fullscreen_entry(&harness.latest).0, AREA);
             assert_eq!(
                 harness.latest.windows[&window_id()].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             harness.shutdown();
         })
@@ -242,7 +242,7 @@ async fn published_mode_exit_then_reentry_restarts_fullscreen_sizing() {
             harness.step();
             assert_ne!(
                 harness.latest.windows[&window_id()].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             harness.handle().handle_action(Action::Toggle {
                 target: ToggleTarget::Fullscreen,
@@ -250,7 +250,7 @@ async fn published_mode_exit_then_reentry_restarts_fullscreen_sizing() {
             harness.step();
             assert_eq!(
                 harness.latest.windows[&window_id()].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             assert_eq!(
                 harness.windows.frame(window_id()),
@@ -508,7 +508,7 @@ async fn eligible_aligned_smaller_observation_reports_limits_before_core_fits() 
             assert_eq!(harness.windows.frame(window_id()).width().value(), 1100);
             assert_eq!(
                 harness.latest.windows[&window_id()].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             harness.shutdown();
         })

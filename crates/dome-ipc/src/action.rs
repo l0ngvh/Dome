@@ -45,31 +45,30 @@ pub enum Query {
     Monitors,
 }
 
-/// `bundle_id` is populated on macOS, `executable_path` on Windows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinimizedWindow {
     pub id: WindowHandle,
     pub title: String,
     pub app_name: Option<String>,
+    /// Set only on macOS.
     pub bundle_id: Option<String>,
+    /// Set only on Windows.
     pub executable_path: Option<String>,
 }
 
-/// Wire DTO for `Query::Monitors`. Not `MonitorInfo`, which both platform layers
-/// already define.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MonitorDetails {
     pub device_name: String,
     pub unique_name: String,
-    /// Session-scoped.
+    /// The macOS display identifier, or `None` on other platforms. The value is
+    /// valid only for the current login session.
     pub cg_display_id: Option<u32>,
-    /// Windows can reassign it to another display, so it is restamped every
-    /// reconcile.
+    /// Set only on Windows, which can renumber this name when displays are reconnected.
     pub gdi_device: Option<String>,
     pub work_area: MonitorFrame,
 }
 
-/// Core's `PixelRect` is generic over a unit tag, so it does not serialize.
+/// Every value is in pixels.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MonitorFrame {
     pub x: i32,
@@ -78,16 +77,15 @@ pub struct MonitorFrame {
     pub height: i32,
 }
 
-/// Serializable workspace metadata for IPC queries. External tools (status bars,
-/// scripts) consume this as JSON over IPC -- the JSON field names are the
-/// stability contract, not this Rust type.
+/// One workspace as returned for `Query::Workspaces`, in a form that serializes
+/// over IPC. The JSON field names are the stable contract, not this Rust type.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceInfo {
     pub name: String,
     /// The owning monitor's stored `unique_name`, the position-ranked name
-    /// shown to the user. For a Parked workspace this is the ORIGIN
-    /// monitor's stored `unique_name`, frozen at unplug, which is NOT
-    /// currently connected.
+    /// shown to the user. For a Parked workspace, this field holds the name of
+    /// the monitor the workspace was on when that monitor was unplugged. That
+    /// monitor is not currently connected.
     pub monitor: String,
     /// The attached monitor's session-scoped macOS display id, null when parked.
     pub cg_display_id: Option<u32>,
@@ -125,8 +123,8 @@ pub enum Action {
     },
     Grow,
     Shrink,
-    /// Not bindable in a keymap because a `WindowHandle` is not stable
-    /// across daemon restarts, so a bound id would mean nothing after a reload.
+    /// Keymaps cannot bind this action, because a `WindowHandle` does not survive a daemon
+    /// restart.
     UnminimizeWindow {
         id: WindowHandle,
     },

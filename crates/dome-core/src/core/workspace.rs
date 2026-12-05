@@ -42,12 +42,11 @@ impl Workspace {
 }
 
 impl<U: crate::UnitKind> Hub<U> {
-    /// Switches to the workspace without protecting the result, so each caller
-    /// protects it as the focus request it serves.
     #[tracing::instrument(skip(self))]
     pub(super) fn focus_workspace_with_id(&mut self, workspace_id: WorkspaceId) {
         let current_ws = self.current_workspace();
         if workspace_id == current_ws {
+            self.unmanaged_selection = None;
             tracing::debug!(workspace = %workspace_id, operation = "focus_workspace", reason = "already_focused", "Core workspace focus unchanged");
             return;
         }
@@ -60,6 +59,7 @@ impl<U: crate::UnitKind> Hub<U> {
             workspace_id,
             SwitchProtection::Never,
         );
+        self.unmanaged_selection = None;
     }
 
     #[tracing::instrument(skip(self, now))]
@@ -79,11 +79,6 @@ impl<U: crate::UnitKind> Hub<U> {
                 self.focus_workspace_with_id(ws_id);
             }
             Some(m) => {
-                // A detached monitor selector brings that monitor's parked
-                // workspace into view on the primary it parked onto, by pointing
-                // the rental host's active workspace at it. No match means nothing
-                // to do, because a workspace cannot be created on a monitor that
-                // is gone.
                 if let Some(ws_id) = self.parked_workspace_by_origin(name, m) {
                     let host = self.access.workspaces.get(ws_id).monitor;
                     let prior_workspace = self.access.monitors.get(host).active_workspace();
@@ -103,6 +98,7 @@ impl<U: crate::UnitKind> Hub<U> {
                 }
             }
         }
+        self.unmanaged_selection = None;
         self.protect_focus_request(now);
         true
     }
@@ -114,15 +110,17 @@ impl<U: crate::UnitKind> Hub<U> {
         monitor: Option<&str>,
         now: Instant,
     ) {
+        if let Some(id) = self.unmanaged_selection {
+            tracing::debug!(window_handle = %self.window_handle(id), %id, membership = ?self.access.windows.get(id).membership, workspace = target, operation = "move_to_workspace", "Core workspace move skipped for unmanaged selection");
+            return;
+        }
         let current_ws = self.current_workspace();
         let target_ws = match monitor {
             None => Some(self.get_or_create_workspace_on(target, None)),
             Some(m) if let Some(mon) = self.monitor_id_by_selector(m) => {
                 Some(self.get_or_create_workspace_on(target, Some(mon)))
             }
-            // A detached monitor selector deposits into that monitor's parked
-            // workspace, so the window travels back when the monitor returns. No
-            // match means nothing to do, because there is nowhere to put it.
+            // Dome cannot create a workspace on a monitor that is not attached.
             Some(m) => self.parked_workspace_by_origin(target, m),
         };
         let Some(target_ws) = target_ws else {
@@ -138,7 +136,6 @@ impl<U: crate::UnitKind> Hub<U> {
         self.move_focused_across_workspaces(current_ws, target_ws, now);
     }
 
-    /// Creates each workspace that the layout file names under a connected monitor.
     pub(super) fn create_named_workspaces(&mut self) {
         let named: Vec<(MonitorId, String)> = self
             .access
@@ -154,8 +151,6 @@ impl<U: crate::UnitKind> Hub<U> {
         }
     }
 
-    /// Allocates a workspace on `monitor` and loads its layout entry, so no workspace exists
-    /// without one.
     pub(super) fn create_workspace(&mut self, name: String, monitor: MonitorId) -> WorkspaceId {
         let ws_id = self
             .access
@@ -167,7 +162,7 @@ impl<U: crate::UnitKind> Hub<U> {
         ws_id
     }
 
-    /// Expects the old strategy state and slots to be cleared.
+    /// The old strategy state and slots of `ws_id` must already be cleared.
     pub(super) fn rebuild_workspace(
         &mut self,
         ws_id: WorkspaceId,
@@ -176,7 +171,7 @@ impl<U: crate::UnitKind> Hub<U> {
     ) {
         let mut free_slots = self.strategies.create_workspace(&mut self.access, ws_id);
         for (window_id, border_box) in windows {
-            let metadata = self.access.windows.get(window_id).metadata.as_ref();
+            let metadata = self.access.windows.get(window_id).require_metadata();
             let slot_position = free_slots.iter().position(|&id| {
                 metadata.matches_window_matcher(&self.access.slots.get(id).matcher)
             });
@@ -188,7 +183,6 @@ impl<U: crate::UnitKind> Hub<U> {
         }
     }
 
-    /// Moves the focused child of `from` to `to`, preserving display mode for windows.
     #[tracing::instrument(skip(self, now))]
     pub(super) fn move_focused_across_workspaces(
         &mut self,
@@ -204,9 +198,9 @@ impl<U: crate::UnitKind> Hub<U> {
             tracing::debug!(prior_workspace = %from, workspace = %to, operation = "move_to_workspace", reason = "no_selection", "Core workspace move ignored");
             return;
         };
-        // The whole subtree leaves in one step, so no window inside it becomes
-        // the source's selection on the way out.
         let departing = self.access.children_dfs(child);
+        // Removing the whole subtree in one call keeps each window inside it from
+        // becoming the source workspace's selection in turn.
         self.access.remove_focus_children(from, &departing, now);
         match child {
             Child::Window(window_id) => {
@@ -248,7 +242,6 @@ impl<U: crate::UnitKind> Hub<U> {
         self.reveal_selection(to);
     }
 
-    /// Resolves an attached workspace only, even when a parked workspace has the same name.
     fn get_or_create_workspace_on(
         &mut self,
         name: &str,

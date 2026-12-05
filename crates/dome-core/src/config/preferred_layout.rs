@@ -1,5 +1,3 @@
-//! Loads a `layout.lua` file into the preferred layouts it describes.
-
 use anyhow::anyhow;
 
 use crate::core::PreferredLayouts;

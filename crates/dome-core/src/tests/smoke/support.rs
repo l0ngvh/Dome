@@ -1,4 +1,4 @@
-use crate::core::{SizeConstraint, Strategy, TilingConfig, WindowMatcher};
+use crate::core::{SizeConstraint, Strategy, TilingConfig};
 use crate::tests::fixtures::TestDome;
 
 pub(super) fn export_then_apply(dome: &mut TestDome) {
@@ -37,33 +37,8 @@ fn size_constraint(value: SizeConstraint) -> String {
     }
 }
 
-pub(super) fn matcher_source(matcher: &WindowMatcher) -> String {
-    let fields = [
-        ("app", &matcher.app),
-        ("bundle_id", &matcher.bundle_id),
-        ("title", &matcher.title),
-        ("process", &matcher.process),
-        ("class", &matcher.class),
-        ("aumid", &matcher.aumid),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| {
-        value
-            .as_ref()
-            .map(|value| format!("{key} = {}", lua_string(value)))
-    })
-    .collect::<Vec<_>>();
-    format!("{{ {} }}", fields.join(", "))
-}
-
 pub(super) fn tiling_source(tiling: &TilingConfig) -> String {
     let constraints = &tiling.size_constraints;
-    let ignore = tiling
-        .ignore
-        .iter()
-        .map(matcher_source)
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
         "return {{
             layout = '{}', border_size = {},
@@ -71,7 +46,6 @@ pub(super) fn tiling_source(tiling: &TilingConfig) -> String {
             master = {{ master_ratio = {}, master_count = {} }},
             scrolling = {{ column_width = {} }},
             minimum_width = {}, minimum_height = {}, maximum_width = {}, maximum_height = {},
-            ignore = {{ {ignore} }},
         }}",
         strategy_name(tiling.layout),
         tiling.border_size.value(),

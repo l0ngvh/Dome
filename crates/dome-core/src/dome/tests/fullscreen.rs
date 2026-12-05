@@ -9,7 +9,10 @@ fn fullscreen_entry<U: UnitKind>(
     state: &PublishedState<U>,
     window: WindowHandle,
 ) -> (PixelRect<U>, SizeLimits<U>) {
-    assert_eq!(state.windows[&window].display_mode, DisplayMode::Fullscreen);
+    assert_eq!(
+        state.windows[&window].display_mode,
+        Some(DisplayMode::Fullscreen)
+    );
     let layout = state
         .monitors
         .iter()
@@ -148,7 +151,7 @@ fn constraint_changes_are_published_even_when_the_rectangle_does_not_change() {
     dome.unset_fullscreen(window);
     assert_eq!(
         dome.published_state().windows[&window].display_mode,
-        DisplayMode::Tiling
+        Some(DisplayMode::Tiling)
     );
     dome.set_fullscreen(window);
     assert_eq!(fullscreen_entry(&dome.published_state(), window), changed);

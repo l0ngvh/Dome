@@ -33,29 +33,13 @@ fn reload_accepts_every_recorded_tiling_value() {
             maximum_width: SizeConstraint::Percent(99.99999),
             maximum_height: SizeConstraint::Pixels(Length::new(0)),
         };
-        let text = "quote\" slash\\ newline\n\r\t\0\u{7f}7 日本語".to_owned();
-        tiling.ignore = vec![WindowMatcher {
-            title: Some(text.clone()),
-            app: Some(text.clone()),
-            process: Some(text.clone()),
-            bundle_id: Some(text.clone()),
-            class: Some(text.clone()),
-            aumid: Some(text),
-        }];
         assert_tiling_round_trip(&tiling);
         assert!(dome.reload(&tiling_source(&tiling)));
     }
 }
 
 fn assert_tiling_round_trip(tiling: &TilingConfig) {
-    let unignored = TilingConfig {
-        ignore: Vec::new(),
-        ..tiling.clone()
-    };
-    let floor = load_config(&tiling_source(&unignored)).config.tiling.ignore;
-    let mut expected = tiling.clone();
-    expected.ignore.extend(floor);
-    assert_eq!(load_config(&tiling_source(tiling)).config.tiling, expected);
+    assert_eq!(load_config(&tiling_source(tiling)).config.tiling, *tiling);
 }
 
 #[test]
@@ -245,9 +229,9 @@ fn replay_skips_missing_producers_and_allows_repeated_titles() {
     replay_without_capture(&operations, master_dome);
 }
 
-/// The reducer only works when a seed replays to the same op sequence every
-/// time. A process-randomized order in generation, such as iterating a
-/// `HashMap` or `HashSet`, breaks that silently.
+/// Guards operation generation against nondeterminism. Iterating a `HashMap` or
+/// `HashSet` during generation would fail this test, because their iteration order
+/// differs between instances.
 #[test]
 fn same_seed_records_the_same_ops() {
     const DETERMINISM_OPS: usize = 4000;

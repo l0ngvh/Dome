@@ -4,8 +4,6 @@ use crate::tests::fixtures::{TestDome, window};
 
 type Leave = fn(&mut TestDome, WindowHandle);
 
-/// The one successor guarantee: when the focused window leaves its workspace,
-/// the window that had focus before it is selected.
 #[test]
 fn focused_window_leaving_selects_the_window_focused_before_it() {
     let leaves: [(&str, Leave); 3] = [

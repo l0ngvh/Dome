@@ -122,8 +122,7 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
         Some(hub.containers.get(container_id).children[index])
     }
 
-    /// Partition-tree invariant: a container holds at least two children. When one child
-    /// remains, dissolve it and promote the survivor to the grandparent.
+    /// The partition tree requires every container to hold at least two children.
     fn delete_container(
         &mut self,
         hub: &mut HubAccess<U>,
@@ -178,25 +177,19 @@ string_enum!(
     "tabbed" => SplitMode::Tabbed,
 );
 
-/// Per-container tiling state.
-///
-/// A non-tabbed container's `direction` differs from its non-tabbed parent's
-/// direction. A tabbed container is exempt because `direction()` returns `None`
-/// for it. `maintain_direction_invariance` enforces this.
 #[derive(Debug)]
 pub(super) struct TilingContainerData<U = crate::geometry::Logical> {
     pub(super) parent: Parent,
     pub(super) dimension: Dimension<U>,
-    /// Split axis. Read through `direction()`, which returns `None` when
-    /// `is_tabbed` is set. A value is stored while tabbed to keep the field
-    /// initialised, but it is unused until the container converts back to split.
+    /// Differs from the parent container's direction when neither container is tabbed.
+    /// While `is_tabbed` is set, the stored value is unused until the container converts
+    /// back to split.
     direction: Direction,
     /// Direction the next child extends. Automatic tiling derives it from the
     /// container's shape, so it can differ from `direction`.
     spawn_direction: Direction,
     pub(super) is_tabbed: bool,
     active_tab_index: usize,
-    /// Preferred container slot this live container materializes, if any.
     pub(super) held_slot: Option<PreferredContainerSlotId>,
 }
 

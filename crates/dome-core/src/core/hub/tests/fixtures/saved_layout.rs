@@ -1,5 +1,3 @@
-/// A saved layout file read back through Lua, so tests inspect only what the
-/// save wrote.
 pub(crate) struct SavedLayout {
     monitors: mlua::Table,
     _lua: mlua::Lua,
@@ -23,8 +21,6 @@ impl SavedLayout {
         self.workspace(monitor, workspace).is_some()
     }
 
-    /// Titles of the matchers in the workspace's `list` field, such as `float`
-    /// or `fullscreen`, in file order. A missing list reads as empty.
     pub(crate) fn titles(&self, monitor: &str, workspace: &str, list: &str) -> Vec<String> {
         let workspace = self
             .workspace(monitor, workspace)

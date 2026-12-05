@@ -130,8 +130,8 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
         };
         let pane = self.workspaces.get_mut(&ws_id).unwrap().pane_mut(kind);
         pane.display = match pane.display {
-            PaneDisplay::Tiled => PaneDisplay::Tabbed,
-            PaneDisplay::Tabbed => PaneDisplay::Tiled,
+            PaneDisplay::Tiling => PaneDisplay::Tabbed,
+            PaneDisplay::Tabbed => PaneDisplay::Tiling,
         };
         self.compute_placement(hub, ws_id);
     }
@@ -199,8 +199,8 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
         true
     }
 
-    /// Widens or narrows the pane of the focused window by 0.05 of the work area width. The two
-    /// panes split the width, so a step on the secondary pane moves the master ratio the other way.
+    /// The master ratio is the master pane's fraction of the work area width, and the secondary
+    /// pane takes the rest, so growing the secondary pane lowers the ratio.
     pub(super) fn resize_focused_pane(
         &mut self,
         hub: &mut HubAccess<U>,

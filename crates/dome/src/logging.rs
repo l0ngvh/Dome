@@ -16,8 +16,8 @@ pub(crate) trait Logger {
 }
 
 impl FileLogger {
-    // Capture startup events at Info before applying the configured level,
-    // unless the environment overrides filtering.
+    /// When `RUST_LOG` holds a valid filter, that filter applies and `set_level` on the
+    /// returned logger has no effect.
     pub(crate) fn init() -> Self {
         let (filter, handle) = match EnvFilter::try_from_default_env() {
             Ok(f) => (reload::Layer::new(f).0, None),
@@ -68,8 +68,8 @@ fn make_filter(level: LogLevel) -> EnvFilter {
     EnvFilter::new(format!("off,dome={}", level.as_str()))
 }
 
-// Newtype so the file layer gets its own FormattedFields span extension,
-// avoiding ANSI bleed from the stdout layer.
+// With the stdout layer's formatter type, the file layer would reuse the stdout layer's
+// cached span fields, ANSI escape codes included.
 struct FileFields(DefaultFields);
 
 impl<'writer> fmt::FormatFields<'writer> for FileFields {

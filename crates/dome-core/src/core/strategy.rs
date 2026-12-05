@@ -5,6 +5,7 @@ use crate::core::MonitorSelector;
 use crate::core::TilingConfig;
 use crate::core::hub::HubAccess;
 use crate::core::master::MasterStrategy;
+use crate::core::matcher::WindowMode;
 use crate::core::node::{
     Child, Constraints, ContainerId, Dimension, Direction, DisplayMode, FractionalLength, Length,
     LimitObservation, PixelRect, WindowId, WorkspaceId,
@@ -65,8 +66,6 @@ pub(crate) enum TilingAction {
 }
 
 impl TilingAction {
-    /// The tiling operation a wire action names, or `None` for an action that
-    /// is not a tiling operation.
     pub(crate) fn from_action(action: &crate::action::Action) -> Option<Self> {
         use crate::action::Action;
 
@@ -174,10 +173,7 @@ pub(super) enum FocusedChild {
     Tiling(Child),
 }
 
-/// Owns all non-minimized windows on its workspaces, including their modes, stacking and focus.
-/// Float support and the fullscreen toggle are optional. App-controlled fullscreen is required.
-/// A method changing layout computes placement before returning. No method selects a free
-/// matching window slot or holds or releases one. Held slots may be inspected for placement.
+/// An implementation must not select, hold or release a window slot.
 pub(super) trait TilingStrategy<U: crate::UnitKind>: std::fmt::Debug {
     fn create_workspace(
         &mut self,
@@ -229,6 +225,18 @@ pub(super) trait TilingStrategy<U: crate::UnitKind>: std::fmt::Debug {
         window_id: WindowId,
         now: Instant,
     ) -> DisplayMode<U>;
+
+    /// Changes one attached window's arrangement membership without removing its
+    /// workspace focus entry. `fallback_float_border_box` is used when the source
+    /// mode has no rectangle to preserve.
+    fn change_window_mode(
+        &mut self,
+        hub: &mut HubAccess<U>,
+        window_id: WindowId,
+        target: WindowMode,
+        fallback_float_border_box: PixelRect<U>,
+        now: Instant,
+    );
 
     fn detach_container(
         &mut self,
@@ -289,15 +297,7 @@ pub(super) trait TilingStrategy<U: crate::UnitKind>: std::fmt::Debug {
     fn apply_config(&mut self, hub: &mut HubAccess<U>, tiling: &TilingConfig);
 }
 
-/// Resolve one tiling window's effective constraints, in border-box space.
-///
-/// `Window::limits` records what the app asked for, which describes its content
-/// area, so each per-window limit gains `2 * border` here. The global
-/// `size_constraints` are already border-box and must not be outset, or what a
-/// percentage means would start depending on `border_size`.
-///
-/// A per-window max tightens the global max, it does not replace it. An app that
-/// declares a huge cap would otherwise escape the configured one.
+/// The returned constraints are in border-box space.
 pub(super) fn window_constraints<U: crate::UnitKind>(
     hub: &HubAccess<U>,
     size_constraints: &SizeConstraints,
@@ -318,10 +318,13 @@ pub(super) fn window_constraints<U: crate::UnitKind>(
         .maximum_height
         .resolve(screen_height, scale);
 
+    // A window's limits describe its content area, so they gain two border widths. The global
+    // `size_constraints` are already border-box, and outsetting them would make a percentage
+    // depend on `border_size`.
     let outset = FractionalLength::from_pixels(hub.border_for_scale(scale) * 2);
     let limits = window.limits();
-    // Filter before the outset. A non-positive stored limit is not a limit at all, and outsetting
-    // it first would turn it into a spurious `2 * border` cap that collapses the slot.
+    // A non-positive stored limit means no limit. Outsetting such a limit would turn it into a
+    // false `2 * border` cap that collapses the slot.
     let outset_limit = |v: Option<FractionalLength<U>>| {
         v.filter(|v| *v > FractionalLength::ZERO)
             .map_or(FractionalLength::ZERO, |v| v + outset)
@@ -331,6 +334,8 @@ pub(super) fn window_constraints<U: crate::UnitKind>(
     let win_max_w = outset_limit(limits.max_width);
     let win_max_h = outset_limit(limits.max_height);
 
+    // A window's maximum tightens the global maximum instead of replacing it, so an app that
+    // declares a huge maximum cannot escape the configured one.
     let max_w = tighter_max(win_max_w, global_max_w);
     let max_h = tighter_max(win_max_h, global_max_h);
 
@@ -353,7 +358,8 @@ pub(super) fn window_constraints<U: crate::UnitKind>(
     }
 }
 
-/// `FractionalLength::ZERO` means no cap, so it cannot take part in a plain `min`.
+/// The tighter of two maximum sizes, where `FractionalLength::ZERO` means no cap. A plain
+/// `min` would wrongly treat a missing cap as the tightest one.
 pub(super) fn tighter_max<U>(
     a: FractionalLength<U>,
     b: FractionalLength<U>,
@@ -365,7 +371,6 @@ pub(super) fn tighter_max<U>(
     }
 }
 
-/// The size a capped child takes in `slot_extent`, with the offset that centers it there.
 pub(super) fn apply_max_constraint<U>(
     max: FractionalLength<U>,
     slot_extent: FractionalLength<U>,
@@ -381,7 +386,6 @@ pub(super) fn apply_max_constraint<U>(
 
 pub(super) use crate::geometry::translate;
 
-/// Zero height when the container is not tabbed.
 pub(super) fn tab_bar_band<U>(
     border_box: PixelRect<U>,
     dim: Dimension<U>,
@@ -412,14 +416,11 @@ pub(super) fn visible_tab_bar_band<U>(
         .unwrap_or(PixelRect::ZERO)
 }
 
-/// The windows and tabbed containers a strategy's tiling layer shows, before floats join them.
 pub(super) type TiledPlacements<U> = (
     Vec<(crate::WindowHandle, crate::publication::WorkspaceEntry<U>)>,
     Vec<crate::publication::TabbedContainer<U>>,
 );
 
-/// The layout of a workspace that `window_id` covers in fullscreen. The window is fitted to
-/// its known limits and centered in the work area of the workspace's monitor.
 pub(super) fn fullscreen_layout<U: crate::UnitKind>(
     hub: &HubAccess<U>,
     ws_id: WorkspaceId,
@@ -459,8 +460,7 @@ pub(super) fn container_tabs<U: crate::UnitKind>(
         .collect()
 }
 
-/// Distribute `container_size` across `constraints` so every child whose
-/// (min, max) range straddles the result receives the same uniform size.
+/// A maximum of zero means the child has no maximum.
 pub(super) fn distribute_space<U>(
     constraints: &[(FractionalLength<U>, FractionalLength<U>)],
     container_size: FractionalLength<U>,

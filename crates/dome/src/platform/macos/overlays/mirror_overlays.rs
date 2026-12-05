@@ -132,7 +132,8 @@ impl MirrorGeometry {
             Some(border) => theme.border_color(border.is_highlighted, border.urgent),
             None => Color32::TRANSPARENT,
         };
-        // The flipped hosting view makes min-Y the upper edge.
+        // The hosting view is flipped, so min-Y is the upper edge. Each edge cropped from the
+        // source loses the rounded corners on that edge.
         let mut rounded_corners = CACornerMask::all();
         if show.source.x.value() > 0.0 {
             rounded_corners

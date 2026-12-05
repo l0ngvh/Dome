@@ -1,3 +1,4 @@
+use crate::platform::macos::window_server::AttributeOutcome;
 use std::rc::Rc;
 
 use dome_core::WindowHandle;
@@ -10,7 +11,8 @@ use crate::action::{Action, FocusTarget};
 use crate::platform::macos::appkit::SimulatedNativeServices;
 use crate::platform::macos::window_server::acquire_observed_window;
 use crate::platform::macos::window_server::{
-    AppObservation, SimulatedWindowServer, SystemObservation, WindowNotification,
+    AppObservation, NativeFullscreenObservation, SimulatedWindowServer, SystemObservation,
+    WindowNotification,
 };
 
 async fn admit(harness: &mut CompositorHarness, id: WindowHandle) {
@@ -45,22 +47,12 @@ async fn own_process_window_is_rejected_before_acquired_notification() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_access_precedes_manageability_and_later_discovery_is_reconsidered() {
+async fn early_tracking_keeps_non_root_and_non_settable_windows_unmanaged_by_default() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for rejected in [
-                "title",
-                "role",
-                "subrole",
-                "root",
-                "position",
-                "size",
-                "main",
-                "minimized",
-            ] {
+            for trait_name in ["root", "position", "size", "main"] {
                 let id = WindowHandle::new(41);
-                let other = WindowHandle::new(42);
-                let windows = SimulatedWindowServer::new(&[(id, INITIAL), (other, INITIAL)]);
+                let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
                 let mut harness = CompositorHarness::start(
                     "return { border_size = 0, minimum_width = 1, minimum_height = 1 }",
                     vec![primary_monitor()],
@@ -68,15 +60,11 @@ async fn native_access_precedes_manageability_and_later_discovery_is_reconsidere
                 )
                 .await;
                 let mut observation = observed_window(id, INITIAL);
-                match rejected {
-                    "title" => observation.metadata.title = None,
-                    "role" => observation.role = Some("AXButton".into()),
-                    "subrole" => observation.subrole = Some("AXDialog".into()),
-                    "root" => observation.is_root = false,
-                    "position" => observation.position_settable = false,
-                    "size" => observation.size_settable = false,
-                    "main" => observation.main_settable = false,
-                    "minimized" => observation.minimized = Some(true),
+                match trait_name {
+                    "root" => observation.is_root = Some(false),
+                    "position" => observation.position_settable = Some(false),
+                    "size" => observation.size_settable = Some(false),
+                    "main" => observation.main_settable = Some(false),
                     _ => unreachable!(),
                 }
                 harness
@@ -92,19 +80,9 @@ async fn native_access_precedes_manageability_and_later_discovery_is_reconsidere
                 );
                 harness.deliver_notifications();
                 harness.step();
-                assert!(!harness.latest.windows.contains_key(&id), "{rejected}");
-                admit(&mut harness, other).await;
-                assert!(harness.latest.windows.contains_key(&other));
+                assert!(!harness.latest.windows.contains_key(&id), "{trait_name}");
+                assert!(harness.server.contains_window(id));
                 assert_eq!(harness.windows.frame(id), INITIAL);
-                acquire_observed_window(
-                    &harness.server,
-                    observed_window(id, INITIAL),
-                    Rc::new(harness.windows.clone()),
-                );
-                harness.deliver_notifications();
-                harness.step();
-                assert!(harness.latest.windows.contains_key(&id), "{rejected}");
-                assert_ne!(harness.windows.frame(id), INITIAL);
                 harness.shutdown();
             }
         })
@@ -231,20 +209,447 @@ async fn incomplete_retained_observations_and_empty_system_inventory_preserve_un
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn retained_focus_admission_reaches_core_and_selects_window() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1 }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            harness.windows.take_submissions();
+            harness.server.retain_focus(
+                id,
+                PROCESS_ID,
+                dome_core::core_handle::FocusTrace::new(
+                    "retained_focus_admission",
+                    Some(PROCESS_ID as u32),
+                ),
+            );
+            acquire_observed_window(
+                &harness.server,
+                observed_window(id, INITIAL),
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+
+            assert!(harness.latest.windows.contains_key(&id));
+            assert_eq!(harness.latest.selected_window, Some(id));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn duplicate_attribute_readiness_starts_one_detected_hook() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "local runs = 0; return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) runs = runs + 1; if runs == 1 then window:tile() else window:float() end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut pending = observed_window(id, INITIAL);
+            pending.role = AttributeOutcome::MessagingFailure;
+            pending.metadata.role = None;
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                pending,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+            assert!(!harness.latest.windows.contains_key(&id));
+
+            let ready = observed_window(id, INITIAL);
+            harness.notification(WindowNotification::AttributesReady(ready.clone()));
+            harness.notification(WindowNotification::AttributesReady(ready));
+            harness.step();
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn detected_hook_observes_reported_absent_role() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) if tostring(window.role) == '<none>' then window:float() end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut absent = observed_window(id, INITIAL);
+            absent.role = AttributeOutcome::ReportedAbsent;
+            absent.metadata.role = Some(dome_core::AttributeValue::Absent);
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                absent,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Float)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_detection_role_update_does_not_start_changed_hook() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) window:tile() end, on_window_state_changed = function(window) window:float() end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut pending = observed_window(id, INITIAL);
+            pending.subrole = AttributeOutcome::MessagingFailure;
+            pending.metadata.subrole = None;
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                pending,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+
+            let mut ready = observed_window(id, INITIAL);
+            ready.role = AttributeOutcome::Value("AXGroup".into());
+            ready.metadata.role = Some(dome_core::AttributeValue::Value("AXGroup".into()));
+            harness.notification(WindowNotification::AllWindows(SystemObservation {
+                terminated_pids: vec![],
+                hidden_pids: vec![],
+                apps: vec![AppObservation::new(
+                    PROCESS_ID,
+                    vec![ready.clone()],
+                    [(id, ready)].into(),
+                    [id].into(),
+                    harness.now(),
+                )],
+            }));
+            harness.deliver_notifications();
+            harness.step();
+
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_role_change_reaches_changed_hook_for_unmanaged_native_fullscreen_window() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "local changed_runs = 0; return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) window:unmanage() end, on_window_state_changed = function(window) if window.role == AXGroup then changed_runs = changed_runs + 1; if changed_runs == 1 then window:tile() else window:float() end end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut initial = observed_window(id, INITIAL);
+            initial.role = AttributeOutcome::ReportedAbsent;
+            initial.metadata.role = Some(dome_core::AttributeValue::Absent);
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                initial,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+            assert!(!harness.latest.windows.contains_key(&id));
+            assert!(harness.server.contains_window(id));
+
+            let now = harness.now();
+            let inventory = |role, metadata_role| {
+                let mut changed = observed_window(id, INITIAL);
+                changed.role = role;
+                changed.metadata.role = metadata_role;
+                changed.native_fullscreen = Some(true);
+                WindowNotification::AllWindows(SystemObservation {
+                    terminated_pids: vec![],
+                    hidden_pids: vec![],
+                    apps: vec![AppObservation::new(
+                        PROCESS_ID,
+                        vec![changed.clone()],
+                        [(id, changed)].into(),
+                        [id].into(),
+                        now,
+                    )],
+                })
+            };
+            harness.notification(inventory(AttributeOutcome::MessagingFailure, None));
+            harness.step();
+            assert!(!harness.latest.windows.contains_key(&id));
+
+            let group = Some(dome_core::AttributeValue::Value("AXGroup".into()));
+            harness.notification(inventory(
+                AttributeOutcome::Value("AXGroup".into()),
+                group.clone(),
+            ));
+            harness.step();
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+
+            harness.notification(inventory(AttributeOutcome::MessagingFailure, None));
+            harness.step();
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+
+            harness.notification(inventory(
+                AttributeOutcome::Value("AXGroup".into()),
+                group,
+            ));
+            harness.step();
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_subrole_change_reaches_changed_hook_for_unmanaged_window() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) window:unmanage() end, on_window_state_changed = function(window) if window.subrole == AXDialog then window:tile() end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            admit(&mut harness, id).await;
+            assert!(!harness.latest.windows.contains_key(&id));
+            assert!(harness.server.contains_window(id));
+
+            let mut changed = observed_window(id, INITIAL);
+            changed.subrole = AttributeOutcome::Value("AXDialog".into());
+            changed.metadata.subrole =
+                Some(dome_core::AttributeValue::Value("AXDialog".into()));
+            harness.notification(WindowNotification::AllWindows(SystemObservation {
+                terminated_pids: vec![],
+                hidden_pids: vec![],
+                apps: vec![AppObservation::new(
+                    PROCESS_ID,
+                    vec![changed.clone()],
+                    [(id, changed)].into(),
+                    [id].into(),
+                    harness.now(),
+                )],
+            }));
+            harness.step();
+
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inventory_native_fullscreen_updates_unmanaged_window_without_changing_mode() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) window:unmanage() end, on_window_state_changed = function(window) if window.is_fullscreen then window:tile() end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut initial = observed_window(id, INITIAL);
+            initial.rect = None;
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                initial,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+            assert!(!harness.latest.windows.contains_key(&id));
+            assert!(!harness.compositor.controls.contains_key(&id));
+
+            let mut fullscreen = observed_window(id, INITIAL);
+            fullscreen.rect = None;
+            fullscreen.native_fullscreen = Some(true);
+            harness.notification(WindowNotification::AppWindows(AppObservation::new(
+                PROCESS_ID,
+                vec![fullscreen.clone()],
+                [(id, fullscreen)].into(),
+                [id].into(),
+                harness.now(),
+            )));
+            harness.step();
+            assert!(!harness.latest.windows.contains_key(&id));
+            assert!(!harness.compositor.controls.contains_key(&id));
+
+            harness.notification(WindowNotification::Title {
+                id,
+                title: Some("Changed".into()),
+            });
+            harness.step();
+            assert!(harness.latest.windows.contains_key(&id));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_fullscreen_false_without_geometry_clears_unmanaged_window_fact() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = WindowHandle::new(41);
+            let windows = SimulatedWindowServer::new(&[(id, INITIAL)]);
+            let mut harness = CompositorHarness::start(
+                "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) window:unmanage() end, on_window_state_changed = function(window) if window.is_fullscreen then window:float() else window:tile() end end }",
+                vec![primary_monitor()],
+                windows,
+            )
+            .await;
+            let mut initial = observed_window(id, INITIAL);
+            initial.native_fullscreen = Some(true);
+            harness
+                .server
+                .state
+                .borrow_mut()
+                .apps
+                .insert(PROCESS_ID, true);
+            acquire_observed_window(
+                &harness.server,
+                initial,
+                Rc::new(harness.windows.clone()),
+            );
+            harness.deliver_notifications();
+            harness.step();
+            assert!(harness.server.contains_window(id));
+            assert!(!harness.latest.windows.contains_key(&id));
+
+            harness.notification(WindowNotification::NativeFullscreen(
+                NativeFullscreenObservation::new(
+                    id,
+                    PROCESS_ID,
+                    Some(false),
+                    harness.now(),
+                    None,
+                    None,
+                ),
+            ));
+            harness.step();
+            assert!(harness.server.contains_window(id));
+            assert!(!harness.latest.windows.contains_key(&id));
+
+            harness.notification(WindowNotification::Title {
+                id,
+                title: Some("Changed".into()),
+            });
+            harness.step();
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(dome_core::DisplayMode::Tiling)
+            );
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn removal_is_not_blocked_by_suppression_and_app_removed_removes_all_handles() {
     tokio::task::LocalSet::new()
         .run_until(async {
             for remove_application in [false, true] {
                 let ids = [WindowHandle::new(41), WindowHandle::new(42)];
                 let windows = SimulatedWindowServer::new(&ids.map(|id| (id, INITIAL)));
+                let source = if remove_application {
+                    "return { border_size = 0, minimum_width = 1, minimum_height = 1, on_window_detected = function(window) if window.title == 'Document 42' then window.unmanage() end end }"
+                } else {
+                    "return { border_size = 0, minimum_width = 1, minimum_height = 1 }"
+                };
                 let mut harness = CompositorHarness::start(
-                    "return { border_size = 0, minimum_width = 1, minimum_height = 1 }",
+                    source,
                     vec![primary_monitor()],
                     windows,
                 )
                 .await;
                 for id in ids {
                     admit(&mut harness, id).await;
+                }
+                if remove_application {
+                    assert!(!harness.latest.windows.contains_key(&ids[1]));
+                    assert!(harness.server.contains_window(ids[1]));
                 }
                 harness.notification(if remove_application {
                     WindowNotification::AppRemoved { pid: PROCESS_ID }

@@ -10,7 +10,6 @@ use crate::platform::windows::overlays::resolve_system_font;
 use crate::theme::{Flavor, Theme, apply_catppuccin};
 use dome_core::font::FontConfig;
 
-/// Theme and font installed into one egui context.
 pub(super) struct OverlayStyle {
     flavor: Flavor,
     font: FontConfig,

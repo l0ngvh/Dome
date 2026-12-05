@@ -18,9 +18,6 @@ pub(in crate::platform::windows) fn focus_process_id(
     (process_id != 0).then_some(process_id)
 }
 
-/// Windows blocks SetForegroundWindow unless the calling process just received input.
-/// Attaching input queues would make deactivation wait on a potentially hung app.
-/// A grab from a higher-integrity window can still fail under UIPI.
 pub(super) fn force_set_foreground(hwnd: HWND) {
     let input = [INPUT {
         r#type: INPUT_MOUSE,
@@ -28,6 +25,9 @@ pub(super) fn force_set_foreground(hwnd: HWND) {
     }];
     let window_handle = super::window_handle(hwnd);
     tracing::debug!(%window_handle, operation = "activate", "Executing native activation");
+    // Windows allows SetForegroundWindow from the process that received the last input
+    // event, and this input makes Dome that process. User Interface Privilege Isolation
+    // blocks the input while a window of higher integrity has focus.
     let inserted = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
     if inserted != input.len() as u32 {
         tracing::warn!(%window_handle, operation = "SendInput", inserted, requested = input.len(), "Activation input was not fully inserted");

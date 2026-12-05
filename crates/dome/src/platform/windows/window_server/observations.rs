@@ -4,9 +4,13 @@ use dome_core::{
 use tokio::time::Instant;
 
 pub(super) enum WindowChange {
-    Added {
-        window: WindowObservation,
+    Tracked {
+        window_id: WindowHandle,
         rect: PixelRect<Physical>,
+    },
+    AttributesReady {
+        window: WindowObservation,
+        elevated: bool,
         borderless: bool,
     },
     CornerRadius {
@@ -26,6 +30,10 @@ pub(super) enum WindowChange {
         borderless: Option<bool>,
         constraints: Option<LimitObservation<Physical>>,
     },
+    FullscreenObservation {
+        window_id: WindowHandle,
+        observed_fullscreen: bool,
+    },
     Title {
         window_id: WindowHandle,
         title: String,
@@ -37,23 +45,32 @@ pub(super) enum WindowChange {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::platform::windows) struct WindowObservation {
-    pub(in crate::platform::windows) id: WindowHandle,
-    pub(in crate::platform::windows) pid: u32,
-    pub(in crate::platform::windows) metadata: WindowMetadata,
-    pub(super) constraints: LimitObservation<Physical>,
-    pub(super) corner_radius: FractionalLength<Logical>,
-    pub(in crate::platform::windows) state: NativeWindowState,
+pub(in crate::platform::windows) struct GateObservation {
+    pub(super) id: WindowHandle,
+    pub(super) pid: u32,
+    pub(super) message_only: bool,
+    pub(super) state: NativeWindowState,
+    pub(super) rect: PixelRect<Physical>,
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::platform::windows) struct NativeWindowState {
-    pub(in crate::platform::windows) visible: bool,
-    pub(in crate::platform::windows) minimized: bool,
-    pub(in crate::platform::windows) cloaked: bool,
-    pub(in crate::platform::windows) is_root: bool,
-    pub(in crate::platform::windows) style: u32,
-    pub(in crate::platform::windows) extended_style: u32,
+pub(in crate::platform::windows) struct WindowObservation {
+    pub(super) id: WindowHandle,
+    pub(super) pid: u32,
+    pub(super) metadata: WindowMetadata,
+    pub(super) constraints: LimitObservation<Physical>,
+    pub(super) corner_radius: FractionalLength<Logical>,
+    pub(super) state: NativeWindowState,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct NativeWindowState {
+    pub(super) visible: bool,
+    pub(super) minimized: bool,
+    pub(super) cloaked: bool,
+    pub(super) is_root: bool,
+    pub(super) style: u32,
+    pub(super) extended_style: u32,
 }
 
 impl std::fmt::Display for WindowObservation {
@@ -71,6 +88,9 @@ pub(in crate::platform::windows) struct WindowMetadata {
     pub(in crate::platform::windows) class: Option<String>,
     pub(in crate::platform::windows) aumid: Option<String>,
     pub(in crate::platform::windows) app_name: Option<String>,
+    pub(in crate::platform::windows) style: u32,
+    pub(in crate::platform::windows) ex_style: u32,
+    pub(in crate::platform::windows) is_owned: bool,
 }
 
 impl std::fmt::Display for WindowMetadata {
@@ -113,14 +133,19 @@ pub(in crate::platform::windows) struct MovementObservation {
 
 #[derive(Debug)]
 pub(in crate::platform::windows) enum WindowNotification {
-    ImmediateMovementObserved(MovementObservation),
+    Tracked {
+        window_id: WindowHandle,
+        rect: PixelRect<Physical>,
+    },
     WindowObserved {
         window: WindowObservation,
+        elevated: bool,
         rect: PixelRect<Physical>,
         monitor: MonitorHandle,
         dragged_at: Option<Instant>,
         read_started_at: Instant,
     },
+    ImmediateMovementObserved(MovementObservation),
     WindowRemoved(WindowHandle),
     WindowMinimized {
         window_id: WindowHandle,

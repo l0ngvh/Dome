@@ -228,8 +228,6 @@ impl SharedRenderer {
         }))
     }
 
-    /// The first drawing installs `appearance` into the shared context. Later drawings reuse
-    /// that style, and appearance changes go through `Renderer::set_theme` and `set_font`.
     pub(super) fn create_drawing(
         shared: &Rc<RefCell<Self>>,
         size: Size<Physical>,

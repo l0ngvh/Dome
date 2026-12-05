@@ -12,13 +12,11 @@ use super::ScrollingStrategy;
 /// One entry of a scrolling workspace's `columns` list, left to right.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ColumnConfig {
-    /// Per-column width override.
     pub(in crate::core) width: Option<SizeConstraint>,
-    /// Top to bottom.
+    /// The order runs from the top of the column to the bottom.
     pub(in crate::core) children: Vec<WindowMatcher>,
 }
 
-/// Accepts either a window matcher or a table carrying `width` and `children`.
 impl FromLuaValue for ColumnConfig {
     fn from_lua_value(value: &mlua::Value, cx: &mut LoadContext) -> mlua::Result<Self> {
         let table = as_table(value, "a window matcher, or a column table")?;
@@ -45,18 +43,14 @@ impl FromLuaValue for ColumnConfig {
     }
 }
 
-/// One entry of a workspace's `columns` list, kept as the slot ids of its matchers.
 #[derive(Debug)]
 pub(super) struct PreferredColumnSlot {
-    /// Per-column width override.
     width: Option<SizeConstraint>,
-    /// Top to bottom.
+    /// Tiling slots for the column's windows, top to bottom.
     pub(super) slots: Vec<SlotId>,
 }
 
 impl<U: crate::UnitKind> ScrollingStrategy<U> {
-    /// Allocates one tiling slot per matcher, column slot by column slot and top to bottom
-    /// inside each.
     pub(super) fn allocate_column_slots<V: crate::UnitKind>(
         hub: &mut HubAccess<V>,
         ws_id: WorkspaceId,
@@ -153,7 +147,12 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
                     width: Some(column.width),
                     children: Self::column_windows(hub, column.container)
                         .into_iter()
-                        .map(|window_id| hub.windows.get(window_id).metadata.to_window_matcher())
+                        .map(|window_id| {
+                            hub.windows
+                                .get(window_id)
+                                .require_metadata()
+                                .to_window_matcher()
+                        })
                         .collect(),
                 })
                 .collect(),

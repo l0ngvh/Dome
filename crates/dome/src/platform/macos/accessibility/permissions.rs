@@ -1,4 +1,5 @@
-//! One-time permission setup.
+//! Accessibility trust for the Dome process, which macOS requires before Dome can read or move
+//! the windows of other apps. Only the user can grant the trust, in System Settings.
 
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
@@ -25,11 +26,11 @@ pub(in crate::platform::macos) fn ensure_permissions() -> bool {
     true
 }
 
-/// Runs the run loop rather than sleeping, because the trust value a sleeping
-/// process reads never changes.
+/// Gives up after one minute.
 fn wait_for_accessibility() -> bool {
     let deadline = Instant::now() + GRANT_WAIT;
     while Instant::now() < deadline {
+        // `AXIsProcessTrusted` does not report a new grant to a thread that only sleeps.
         unsafe {
             CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, POLL_INTERVAL.as_secs_f64(), false);
         }
@@ -40,8 +41,8 @@ fn wait_for_accessibility() -> bool {
     false
 }
 
-/// Registers Dome under Privacy & Security > Accessibility, and shows the macOS
-/// dialog. `AXIsProcessTrusted` performs the same check without the dialog.
+/// Asks macOS to show its Accessibility permission dialog for Dome when Dome is
+/// not trusted yet.
 fn prompt_for_accessibility() {
     use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
     use objc2_core_foundation::{CFDictionary, kCFBooleanTrue};

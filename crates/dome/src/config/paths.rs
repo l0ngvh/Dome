@@ -1,4 +1,5 @@
-//! Where Dome's files live on each OS.
+//! Dome's config and log locations follow each operating system's per-user
+//! conventions.
 
 use std::path::{Path, PathBuf};
 
@@ -33,11 +34,10 @@ pub(super) fn default_path() -> String {
     format!("{config_dir}/dome/config.lua")
 }
 
-/// The environment is the first source, because a user who sets `HOME` means it.
-/// An empty value counts as unset, since it would otherwise resolve every path
-/// against the filesystem root.
 #[cfg(target_os = "macos")]
 fn home_dir() -> String {
+    // An empty `HOME` counts as unset, because an empty home would resolve every path against
+    // the filesystem root.
     if let Some(home) = std::env::var("HOME").ok().filter(|s| !s.is_empty()) {
         return home;
     }
@@ -46,11 +46,11 @@ fn home_dir() -> String {
         .expect("no home directory: HOME is unset and the passwd record carries none")
 }
 
-/// launchd can start Dome with no `HOME` at all, and the passwd record is
-/// populated there.
+/// launchd can start Dome with no `HOME` set, and the passwd record still holds the home
+/// directory then.
 #[cfg(target_os = "macos")]
 fn passwd_home() -> Option<String> {
-    // libc owns the passwd record, so freeing it here would be a double free.
+    // libc owns the storage behind the returned record, so Dome must not free it.
     let passwd = unsafe { libc::getpwuid(libc::getuid()) };
     if passwd.is_null() {
         return None;
@@ -65,13 +65,13 @@ fn passwd_home() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `APPDATA` is absent for a service account, and the shell knows the path
-/// without it.
 #[cfg(target_os = "windows")]
 fn roaming_app_data() -> String {
     if let Some(dir) = std::env::var("APPDATA").ok().filter(|s| !s.is_empty()) {
         return dir;
     }
+    // `APPDATA` is absent for a service account, and the shell still reports the roaming
+    // application data folder then.
     known_folder_roaming_app_data()
         .filter(|s| !s.is_empty())
         .expect("no roaming app data directory: APPDATA is unset and the shell reports none")

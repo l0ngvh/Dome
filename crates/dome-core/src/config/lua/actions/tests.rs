@@ -1,5 +1,4 @@
-//! Lua-only tests: the real LuaRuntime runs bindings against a target that
-//! records each call, so no Core is involved.
+//! These tests stop at the action target and never reach Core.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -8,7 +7,6 @@ use std::rc::Rc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::action::{
@@ -16,6 +14,7 @@ use crate::action::{
 };
 use crate::config::{ActionTarget, Keystroke, LuaRuntime};
 use crate::core::TilingAction;
+use crate::tests::fixtures::configuration::load_config;
 
 #[derive(Debug, PartialEq)]
 enum Call {
@@ -26,12 +25,11 @@ enum Call {
     Execute(String),
 }
 
-/// Records every call a binding makes. Each command stays running until the
-/// test finishes it.
+/// An action target that records every call a binding makes. A command it
+/// starts never finishes.
 #[derive(Default)]
 struct RecordingTarget {
     calls: RefCell<Vec<Call>>,
-    running: RefCell<Vec<(String, oneshot::Sender<anyhow::Result<Output>>)>>,
 }
 
 impl RecordingTarget {
@@ -42,23 +40,6 @@ impl RecordingTarget {
 
     fn take_calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.calls.borrow_mut())
-    }
-
-    fn finish(&self, command: &str) {
-        let mut running = self.running.borrow_mut();
-        let index = running
-            .iter()
-            .position(|(running, _)| running == command)
-            .expect("the command is running");
-        let (_, finish) = running.remove(index);
-        let output = Output {
-            status: std::process::ExitStatus::default(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-        finish
-            .send(Ok(output))
-            .expect("the binding awaits the command");
     }
 }
 
@@ -84,13 +65,7 @@ impl ActionTarget for RecordingTarget {
         command: &str,
     ) -> anyhow::Result<LocalBoxFuture<'static, anyhow::Result<Output>>> {
         self.record(Call::Execute(command.to_owned()))?;
-        let (finish, finished) = oneshot::channel();
-        self.running.borrow_mut().push((command.to_owned(), finish));
-        Ok(Box::pin(async move {
-            finished
-                .await
-                .map_err(|_| anyhow::anyhow!("the test dropped the command"))?
-        }))
+        Ok(Box::pin(std::future::pending()))
     }
 }
 
@@ -132,37 +107,6 @@ fn each_tiling_verb_calls_its_typed_action() {
 }
 
 #[test]
-fn awaited_execute_holds_later_actions_until_the_command_finishes() {
-    let (runtime, target) = bound(
-        "return { keymaps = { main = { x = function(a)
-            a.focus_left()
-            a.execute('build'):await()
-            a.focus_right()
-        end } } }",
-    );
-    let mut binding = runtime.run_binding("main", &keystroke("x"));
-    assert!(binding.as_mut().now_or_never().is_none());
-    let focus_left = tiling(&Action::Focus {
-        target: FocusTarget::Left,
-    });
-    assert_eq!(
-        target.take_calls(),
-        [focus_left, Call::Execute("build".to_owned())]
-    );
-
-    target.finish("build");
-    let finished = binding
-        .as_mut()
-        .now_or_never()
-        .expect("the binding finishes after the command");
-    assert!(finished.is_ok(), "{finished:?}");
-    let focus_right = tiling(&Action::Focus {
-        target: FocusTarget::Right,
-    });
-    assert_eq!(target.take_calls(), [focus_right]);
-}
-
-#[test]
 fn close_exit_and_mode_reach_the_target() {
     let (runtime, target) = bound(
         "return { keymaps = { main = { x = function(a)
@@ -186,7 +130,6 @@ fn close_exit_and_mode_reach_the_target() {
     );
 }
 
-/// Runs a binding that never awaits and fails the test on a Lua error.
 fn run(runtime: &LuaRuntime, mode: &str, text: &str) {
     let finished = runtime
         .run_binding(mode, &keystroke(text))
@@ -215,14 +158,20 @@ fn same_key_in_two_modes_runs_each_modes_binding() {
 }
 
 #[test]
-fn edited_defaults_run_only_the_edited_bindings() {
-    let (runtime, target) = bound(
-        "local config = dome.defaults()
+fn edited_defaults_publish_and_run_only_the_edited_bindings() {
+    let source = "local config = dome.defaults()
         config.keymaps.main[Meta + 'x'] = function(a) a.execute('added') end
         config.keymaps.main[Alt + 'h'] = function(a) a.execute('replaced') end
         config.keymaps.main[Alt + 'l'] = nil
-        return { keymaps = config.keymaps }",
-    );
+        return { keymaps = config.keymaps }";
+    let mut expected = load_config("return dome.defaults()").keymaps;
+    assert!(expected.iter().any(|binding| binding == "main alt+l"));
+    expected.retain(|binding| binding != "main alt+l");
+    expected.push("main meta+x".to_owned());
+    expected.sort();
+    assert_eq!(load_config(source).keymaps, expected);
+
+    let (runtime, target) = bound(source);
     run(&runtime, "main", "alt+l");
     run(&runtime, "main", "alt+h");
     run(&runtime, "main", "meta+x");
@@ -269,7 +218,7 @@ const META_LUA: &str = include_str!("../../../../../../resources/dome.meta.lua")
 fn actions_table_has_exactly_the_names_the_type_stub_lists() {
     let stub: BTreeSet<&str> = META_LUA
         .lines()
-        .skip_while(|line| *line != "---@class Actions")
+        .skip_while(|line| *line != "---@class dome.Actions")
         .skip(1)
         .take_while(|line| line.starts_with("---@field "))
         .filter_map(|line| line.split_whitespace().nth(1))
@@ -289,219 +238,40 @@ fn actions_table_has_exactly_the_names_the_type_stub_lists() {
     assert_eq!(target.take_calls(), [Call::Execute(expected)]);
 }
 
+#[rustfmt::skip]
 fn verbs() -> [(&'static str, Action); 32] {
     [
-        (
-            "focus_left()",
-            Action::Focus {
-                target: FocusTarget::Left,
-            },
-        ),
-        (
-            "focus_right()",
-            Action::Focus {
-                target: FocusTarget::Right,
-            },
-        ),
-        (
-            "focus_up()",
-            Action::Focus {
-                target: FocusTarget::Up,
-            },
-        ),
-        (
-            "focus_down()",
-            Action::Focus {
-                target: FocusTarget::Down,
-            },
-        ),
-        (
-            "focus_parent()",
-            Action::Focus {
-                target: FocusTarget::Parent,
-            },
-        ),
-        (
-            "focus_tab_next()",
-            Action::Focus {
-                target: FocusTarget::Tab {
-                    direction: TabDirection::Next,
-                },
-            },
-        ),
-        (
-            "focus_tab_prev()",
-            Action::Focus {
-                target: FocusTarget::Tab {
-                    direction: TabDirection::Prev,
-                },
-            },
-        ),
-        (
-            "focus_monitor_left()",
-            Action::Focus {
-                target: FocusTarget::Monitor {
-                    target: MonitorTarget::Left,
-                },
-            },
-        ),
-        (
-            "focus_monitor_right()",
-            Action::Focus {
-                target: FocusTarget::Monitor {
-                    target: MonitorTarget::Right,
-                },
-            },
-        ),
-        (
-            "focus_monitor_up()",
-            Action::Focus {
-                target: FocusTarget::Monitor {
-                    target: MonitorTarget::Up,
-                },
-            },
-        ),
-        (
-            "focus_monitor_down()",
-            Action::Focus {
-                target: FocusTarget::Monitor {
-                    target: MonitorTarget::Down,
-                },
-            },
-        ),
-        (
-            "move_left()",
-            Action::Move {
-                target: MoveTarget::Left,
-            },
-        ),
-        (
-            "move_right()",
-            Action::Move {
-                target: MoveTarget::Right,
-            },
-        ),
-        (
-            "move_up()",
-            Action::Move {
-                target: MoveTarget::Up,
-            },
-        ),
-        (
-            "move_down()",
-            Action::Move {
-                target: MoveTarget::Down,
-            },
-        ),
-        (
-            "move_to_monitor_left()",
-            Action::Move {
-                target: MoveTarget::Monitor {
-                    target: MonitorTarget::Left,
-                },
-            },
-        ),
-        (
-            "move_to_monitor_right()",
-            Action::Move {
-                target: MoveTarget::Monitor {
-                    target: MonitorTarget::Right,
-                },
-            },
-        ),
-        (
-            "move_to_monitor_up()",
-            Action::Move {
-                target: MoveTarget::Monitor {
-                    target: MonitorTarget::Up,
-                },
-            },
-        ),
-        (
-            "move_to_monitor_down()",
-            Action::Move {
-                target: MoveTarget::Monitor {
-                    target: MonitorTarget::Down,
-                },
-            },
-        ),
-        (
-            "toggle_split()",
-            Action::Toggle {
-                target: ToggleTarget::Spawn,
-            },
-        ),
-        (
-            "rotate()",
-            Action::Toggle {
-                target: ToggleTarget::Direction,
-            },
-        ),
-        (
-            "toggle_tabbed()",
-            Action::Toggle {
-                target: ToggleTarget::Layout,
-            },
-        ),
-        (
-            "toggle_float()",
-            Action::Toggle {
-                target: ToggleTarget::Float,
-            },
-        ),
-        (
-            "toggle_fullscreen()",
-            Action::Toggle {
-                target: ToggleTarget::Fullscreen,
-            },
-        ),
+        ("focus_left()", Action::Focus { target: FocusTarget::Left }),
+        ("focus_right()", Action::Focus { target: FocusTarget::Right }),
+        ("focus_up()", Action::Focus { target: FocusTarget::Up }),
+        ("focus_down()", Action::Focus { target: FocusTarget::Down }),
+        ("focus_parent()", Action::Focus { target: FocusTarget::Parent }),
+        ("focus_tab_next()", Action::Focus { target: FocusTarget::Tab { direction: TabDirection::Next } }),
+        ("focus_tab_prev()", Action::Focus { target: FocusTarget::Tab { direction: TabDirection::Prev } }),
+        ("focus_monitor_left()", Action::Focus { target: FocusTarget::Monitor { target: MonitorTarget::Left } }),
+        ("focus_monitor_right()", Action::Focus { target: FocusTarget::Monitor { target: MonitorTarget::Right } }),
+        ("focus_monitor_up()", Action::Focus { target: FocusTarget::Monitor { target: MonitorTarget::Up } }),
+        ("focus_monitor_down()", Action::Focus { target: FocusTarget::Monitor { target: MonitorTarget::Down } }),
+        ("move_left()", Action::Move { target: MoveTarget::Left }),
+        ("move_right()", Action::Move { target: MoveTarget::Right }),
+        ("move_up()", Action::Move { target: MoveTarget::Up }),
+        ("move_down()", Action::Move { target: MoveTarget::Down }),
+        ("move_to_monitor_left()", Action::Move { target: MoveTarget::Monitor { target: MonitorTarget::Left } }),
+        ("move_to_monitor_right()", Action::Move { target: MoveTarget::Monitor { target: MonitorTarget::Right } }),
+        ("move_to_monitor_up()", Action::Move { target: MoveTarget::Monitor { target: MonitorTarget::Up } }),
+        ("move_to_monitor_down()", Action::Move { target: MoveTarget::Monitor { target: MonitorTarget::Down } }),
+        ("toggle_split()", Action::Toggle { target: ToggleTarget::Spawn }),
+        ("rotate()", Action::Toggle { target: ToggleTarget::Direction }),
+        ("toggle_tabbed()", Action::Toggle { target: ToggleTarget::Layout }),
+        ("toggle_float()", Action::Toggle { target: ToggleTarget::Float }),
+        ("toggle_fullscreen()", Action::Toggle { target: ToggleTarget::Fullscreen }),
         ("grow()", Action::Grow),
         ("shrink()", Action::Shrink),
-        (
-            "increase_master_count()",
-            Action::Master {
-                target: MasterTarget::More,
-            },
-        ),
-        (
-            "decrease_master_count()",
-            Action::Master {
-                target: MasterTarget::Fewer,
-            },
-        ),
-        (
-            "focus_workspace('1')",
-            Action::Focus {
-                target: FocusTarget::Workspace {
-                    name: "1".into(),
-                    monitor: None,
-                },
-            },
-        ),
-        (
-            "move_to_workspace('1')",
-            Action::Move {
-                target: MoveTarget::Workspace {
-                    name: "1".into(),
-                    monitor: None,
-                },
-            },
-        ),
-        (
-            "focus_monitor('east')",
-            Action::Focus {
-                target: FocusTarget::Monitor {
-                    target: MonitorTarget::Name("east".into()),
-                },
-            },
-        ),
-        (
-            "move_to_monitor('east')",
-            Action::Move {
-                target: MoveTarget::Monitor {
-                    target: MonitorTarget::Name("east".into()),
-                },
-            },
-        ),
+        ("increase_master_count()", Action::Master { target: MasterTarget::More }),
+        ("decrease_master_count()", Action::Master { target: MasterTarget::Fewer }),
+        ("focus_workspace('1')", Action::Focus { target: FocusTarget::Workspace { name: "1".into(), monitor: None } }),
+        ("move_to_workspace('1')", Action::Move { target: MoveTarget::Workspace { name: "1".into(), monitor: None } }),
+        ("focus_monitor('east')", Action::Focus { target: FocusTarget::Monitor { target: MonitorTarget::Name("east".into()) } }),
+        ("move_to_monitor('east')", Action::Move { target: MoveTarget::Monitor { target: MonitorTarget::Name("east".into()) } }),
     ]
 }

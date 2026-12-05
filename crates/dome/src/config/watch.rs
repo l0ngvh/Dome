@@ -1,5 +1,5 @@
-//! Live reload. A callback passed to this module runs on the `notify`
-//! watcher's own thread.
+//! A config reload also fires for a config file created after watching starts.
+//! The directory that holds the config file must already exist at that point.
 
 use anyhow::Context;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -30,9 +30,7 @@ pub(crate) fn start_file_watcher(
     Ok(watcher)
 }
 
-/// Returns the directory to watch and the absolute file to match events
-/// against. Only the directory is canonicalized, so a watcher starts for a file
-/// that does not exist yet and fires on its creation.
+/// Fails when the directory does not exist, but succeeds when the file does not exist yet.
 fn watch_target(path: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
     let raw = Path::new(path);
     let file_name = raw

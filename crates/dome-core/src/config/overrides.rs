@@ -7,8 +7,7 @@ use crate::core::{
 use crate::font::{FontConfig, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use std::collections::HashMap;
 
-/// `name` in uppercase on Windows, where a name is case-insensitive, and
-/// unchanged elsewhere.
+/// Windows treats environment variable names as case-insensitive.
 pub(super) fn environment_variable_name(name: &str) -> String {
     if cfg!(target_os = "windows") {
         name.to_uppercase()
@@ -17,8 +16,9 @@ pub(super) fn environment_variable_name(name: &str) -> String {
     }
 }
 
-/// `defaults` must come from the same VM as `user`, because a default binding
-/// is a function that dies with the VM that built it.
+/// `defaults` must come from the same Lua state as `user`, because a default key
+/// binding is a Lua function that becomes invalid once the state that built it is
+/// dropped.
 pub(super) fn read_config(
     user: &mlua::Value,
     defaults: &mlua::Value,
@@ -27,8 +27,6 @@ pub(super) fn read_config(
     let user = as_table(user, "a config table")?;
     let defaults = as_table(defaults, "a config table")?;
     Ok(LoadedConfig {
-        // A present table replaces the bundled keymaps rather than merging, so a
-        // binding the user set to nil stays gone.
         keymaps: user_or_default(cx, user, defaults, "keymaps")?,
         reserved_area: user_or_default(cx, user, defaults, "reserved_area")?,
         config: Config {
@@ -45,14 +43,13 @@ pub(super) fn read_config(
                 master: read_group(cx, user, defaults, "master", read_master)?,
                 scrolling: read_group(cx, user, defaults, "scrolling", read_scrolling)?,
                 size_constraints: read_size_constraints(cx, user, defaults)?,
-                ignore: user_or_default(cx, user, defaults, "ignore")?,
             },
             appearance: Appearance {
                 theme: user_or_default(cx, user, defaults, "theme")?,
                 font: FontConfig {
                     size: user_or_default_with(cx, user, defaults, "font_size", read_font_size)?,
-                    // A nil default leaves the key out of the table, so default.lua
-                    // cannot be required to set this one.
+                    // default.lua cannot be required to set `font_family`, because a nil
+                    // value leaves the key out of its table.
                     family: read_font_family(user, cx).or_else(|| read_font_family(defaults, cx)),
                 },
             },
@@ -60,10 +57,13 @@ pub(super) fn read_config(
             start_at_login: user_or_default(cx, user, defaults, "start_at_login")?,
             env: user_or_default_with(cx, user, defaults, "env", read_env)?,
         },
+        on_window_detected: cx.field(user, "on_window_detected"),
+        on_window_state_changed: cx.field(user, "on_window_state_changed"),
     })
 }
 
-/// Fails the load when default.lua does not set `key` either.
+/// Reads `key` from the user table, or from the defaults when the user table
+/// does not provide it. Fails the load when default.lua does not set `key` either.
 fn user_or_default<T: FromLuaValue>(
     cx: &mut LoadContext,
     user: &mlua::Table,
@@ -73,7 +73,6 @@ fn user_or_default<T: FromLuaValue>(
     user_or_default_with(cx, user, defaults, key, |table, cx| cx.field(table, key))
 }
 
-/// `user_or_default` for a key whose reader also checks the value it reads.
 fn user_or_default_with<T>(
     cx: &mut LoadContext,
     user: &mlua::Table,
@@ -96,8 +95,6 @@ fn required<T: FromLuaValue>(
     value.ok_or_else(|| missing_default(cx, key))
 }
 
-/// default.lua is the last place a value can come from, so a key it leaves out
-/// fails the load.
 fn missing_default(cx: &mut LoadContext, key: &str) -> mlua::Error {
     cx.push(key);
     let path = cx.field_path();
@@ -105,8 +102,6 @@ fn missing_default(cx: &mut LoadContext, key: &str) -> mlua::Error {
     mlua::Error::runtime(format!("default.lua must set {path}"))
 }
 
-/// A present user group falls back to the bundled group key by key. A user
-/// group that is missing or is not a table reads as the bundled group.
 fn read_group<T>(
     cx: &mut LoadContext,
     user: &mlua::Table,
@@ -173,8 +168,6 @@ fn read_scrolling(
     })
 }
 
-/// The pair check runs after the reads, because a minimum and its maximum can
-/// come from different tables.
 fn read_size_constraints(
     cx: &mut LoadContext,
     user: &mlua::Table,
@@ -192,6 +185,8 @@ fn read_size_constraints(
         maximum_width: required(cx, defaults, "maximum_width")?,
         maximum_height: required(cx, defaults, "maximum_height")?,
     };
+    // A minimum and its maximum can come from different tables, so a conflict
+    // between them shows only after both tables are read.
     reconcile_pair(
         cx,
         "width",
@@ -249,8 +244,6 @@ fn read_font_family(table: &mlua::Table, cx: &mut LoadContext) -> Option<String>
     None
 }
 
-/// Drops each entry whose name or value cannot become `KEY=VALUE`, warning
-/// about each one. The `HashMap` read has already dropped a non-string value.
 fn read_env(table: &mlua::Table, cx: &mut LoadContext) -> Option<HashMap<String, String>> {
     let raw: Option<HashMap<String, String>> = cx.field(table, "env");
     let raw = raw?;
@@ -286,9 +279,6 @@ fn env_entry_error(name: &str, value: &str) -> Option<&'static str> {
     }
 }
 
-/// A zero maximum means unlimited, so only a positive maximum can conflict. The
-/// pair is what is inconsistent, so both ends revert rather than one being
-/// picked as the wrong one.
 fn reconcile_pair(
     cx: &mut LoadContext,
     axis: &str,

@@ -39,8 +39,9 @@ pub(super) trait Tray {
 /// Owns the tray icon's hidden top-level window, which receives shell callbacks and
 /// taskbar-restart broadcasts that a message-only window would not receive.
 pub(in crate::platform::windows) struct NativeTray {
-    // Remove the icon before destroying its callback window.
     state: Rc<TrayState>,
+    // Must stay declared after `state`, because Rust drops fields in declaration order and
+    // the tray icon must be removed before its callback window is destroyed.
     window: OwnedHwnd,
     on_action: Rc<dyn Fn(Action)>,
 }

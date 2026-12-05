@@ -42,8 +42,8 @@ string_enum!(
     "fullscreen" => WindowMode::Fullscreen,
 );
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum WindowMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
     Tiling,
     Float,
     Fullscreen,

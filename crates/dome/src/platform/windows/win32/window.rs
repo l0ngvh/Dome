@@ -87,7 +87,8 @@ impl OwnedHwnd {
 }
 
 impl Drop for OwnedHwnd {
-    /// Win32 refuses to destroy a window owned by another thread.
+    /// Win32 refuses to destroy a window owned by another thread, so an `OwnedHwnd` must be
+    /// dropped on the thread that created the window.
     fn drop(&mut self) {
         if let Err(e) = unsafe { DestroyWindow(self.hwnd) } {
             tracing::error!(window_handle = %super::window_handle(self.hwnd), error = %e, operation = "DestroyWindow", "Failed to destroy owned window");

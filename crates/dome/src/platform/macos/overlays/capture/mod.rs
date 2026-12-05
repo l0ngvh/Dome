@@ -118,11 +118,11 @@ async fn create_capture(
     }))
 }
 
-/// Uses Quartz top-left-origin coordinates.
 fn dimension_to_cg_rect(dim: Dimension<Logical>) -> CGRect {
     CGRect {
         origin: CGPoint {
             x: dim.x.value(),
+            // Not flipped, because ScreenCaptureKit source rectangles use a top-left origin.
             y: dim.y.value(),
         },
         size: CGSize {
@@ -137,8 +137,9 @@ impl WindowCapture {
         self.running
     }
 
-    /// `source` is the captured part of the window, relative to the window's top-left corner.
-    /// `scale` is the destination display's backing scale. The captured window may be parked on another display.
+    /// `source` is the captured part of the window in points, relative to the window's
+    /// top-left corner. `scale` is the backing scale of the display that shows the capture, which
+    /// can differ from the display that holds the window.
     async fn update_configuration(
         &mut self,
         source: Dimension<Logical>,
