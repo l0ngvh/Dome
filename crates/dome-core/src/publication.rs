@@ -89,7 +89,7 @@ pub struct PublishedWorkspace {
 pub struct ManagedWindow {
     pub metadata: Box<dyn WindowMetadata>,
     pub workspace: Option<WorkspaceId>,
-    pub display_mode: DisplayMode,
+    pub display_mode: Option<DisplayMode>,
     pub minimized: bool,
     pub urgent: bool,
 }
@@ -145,12 +145,21 @@ pub struct TabEntry {
 
 /// OS-reported size limits, in content-box space, which is what an app's stated
 /// minimum or maximum describes.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct SizeLimits<U> {
     pub min_width: Option<FractionalLength<U>>,
     pub min_height: Option<FractionalLength<U>>,
     pub max_width: Option<FractionalLength<U>>,
     pub max_height: Option<FractionalLength<U>>,
+}
+
+impl<U> PartialEq for SizeLimits<U> {
+    fn eq(&self, other: &Self) -> bool {
+        self.min_width == other.min_width
+            && self.min_height == other.min_height
+            && self.max_width == other.max_width
+            && self.max_height == other.max_height
+    }
 }
 
 impl<U> Copy for SizeLimits<U> {}

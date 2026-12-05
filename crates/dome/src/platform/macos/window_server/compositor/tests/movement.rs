@@ -116,7 +116,7 @@ async fn prompt_movement_publishes_fullscreen_without_settlement() {
             harness.step();
             assert_eq!(
                 harness.latest.windows[&id].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
             assert!(super::fullscreen_placement(&harness.latest, id).is_some());
             harness.shutdown();
@@ -191,7 +191,10 @@ async fn floating_movement_is_adopted_while_tiled_drag_waits_for_completion() {
                 target: ToggleTarget::Float,
             });
             harness.step();
-            assert_eq!(harness.latest.windows[&id].display_mode, DisplayMode::Float);
+            assert_eq!(
+                harness.latest.windows[&id].display_mode,
+                Some(DisplayMode::Float)
+            );
             harness.advance(Duration::from_millis(210));
 
             let floating = PixelRect::new(140, 160, 420, 300);
@@ -208,7 +211,7 @@ async fn floating_movement_is_adopted_while_tiled_drag_waits_for_completion() {
             harness.step();
             assert_eq!(
                 harness.latest.windows[&id].display_mode,
-                DisplayMode::Tiling
+                Some(DisplayMode::Tiling)
             );
             harness.advance(Duration::from_millis(210));
             let dragged = PixelRect::new(30, 50, 800, 600);
@@ -255,7 +258,7 @@ async fn native_fullscreen_exit_requires_confirmed_geometry_and_preserves_parkin
             harness.step();
             assert_eq!(
                 harness.latest.windows[&id].display_mode,
-                DisplayMode::Fullscreen
+                Some(DisplayMode::Fullscreen)
             );
 
             harness.handle().handle_action(workspace("other"));
@@ -273,7 +276,7 @@ async fn native_fullscreen_exit_requires_confirmed_geometry_and_preserves_parkin
                 harness.step();
                 assert_eq!(
                     harness.latest.windows[&id].display_mode,
-                    DisplayMode::Fullscreen
+                    Some(DisplayMode::Fullscreen)
                 );
             }
 
@@ -282,7 +285,7 @@ async fn native_fullscreen_exit_requires_confirmed_geometry_and_preserves_parkin
             harness.step();
             assert_eq!(
                 harness.latest.windows[&id].display_mode,
-                DisplayMode::Tiling
+                Some(DisplayMode::Tiling)
             );
             assert_eq!(harness.windows.frame(id), AREA);
             harness.shutdown();

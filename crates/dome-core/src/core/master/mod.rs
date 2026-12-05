@@ -22,6 +22,7 @@ use crate::core::TilingConfig;
 use crate::core::float::FloatWindows;
 use crate::core::fullscreen::FullscreenWindows;
 use crate::core::hub::HubAccess;
+use crate::core::matcher::WindowMode;
 use crate::core::node::{
     Child, DisplayMode, Length, LimitObservation, Logical, PixelRect, WindowId, WorkspaceId,
 };
@@ -167,6 +168,52 @@ impl<U: UnitKind> TilingStrategy<U> for MasterStrategy<U> {
         };
         hub.remove_focus_children(ws_id, &[Child::Window(id)], now);
         mode
+    }
+
+    fn change_window_mode(
+        &mut self,
+        hub: &mut HubAccess<U>,
+        id: WindowId,
+        target: WindowMode,
+        fallback_float_border_box: PixelRect<U>,
+        now: Instant,
+    ) {
+        let ws_id = hub
+            .windows
+            .get(id)
+            .workspace()
+            .expect("changing mode for an attached window");
+        let state = self.workspaces.get_mut(&ws_id).unwrap();
+        let source = if let Some(border_box) = state.float_windows.detach(id) {
+            DisplayMode::Float { border_box }
+        } else if state.fullscreen_windows.detach(id) {
+            DisplayMode::Fullscreen
+        } else {
+            let border_box = self.tile_border_box(hub, ws_id, id);
+            self.detach_tiling_window(hub, ws_id, id);
+            DisplayMode::Float { border_box }
+        };
+
+        match target {
+            WindowMode::Tiling => self.attach_tiling_window(hub, id, ws_id, None, now),
+            WindowMode::Float => {
+                let border_box = match source {
+                    DisplayMode::Float { border_box } => border_box,
+                    DisplayMode::Tiling | DisplayMode::Fullscreen => fallback_float_border_box,
+                };
+                self.workspaces
+                    .get_mut(&ws_id)
+                    .unwrap()
+                    .float_windows
+                    .attach(id, border_box);
+            }
+            WindowMode::Fullscreen => self
+                .workspaces
+                .get_mut(&ws_id)
+                .unwrap()
+                .fullscreen_windows
+                .attach(id),
+        }
     }
 
     fn set_fullscreen(&mut self, hub: &mut HubAccess<U>, window_id: WindowId, _now: Instant) {

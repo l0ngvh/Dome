@@ -92,7 +92,7 @@ impl<U: UnitKind> FloatWindows<U> {
     pub(super) fn export<V: UnitKind>(&self, hub: &HubAccess<V>) -> Vec<WindowMatcher> {
         self.windows
             .iter()
-            .map(|&(id, _)| hub.windows.get(id).metadata.to_window_matcher())
+            .map(|&(id, _)| hub.windows.get(id).require_metadata().to_window_matcher())
             .collect()
     }
 

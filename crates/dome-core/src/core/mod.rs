@@ -21,16 +21,21 @@ mod workspace;
 #[path = "../test_harness.rs"]
 pub mod test_harness;
 
+pub use crate::publication::SizeLimits as SnapshotSizeLimits;
 pub(crate) use hub::Hub;
 #[cfg(test)]
 pub(crate) use hub::fixtures;
 pub(crate) use master::{MasterConfig, read_master_count_override, read_master_ratio_override};
-pub use matcher::{WindowMatcher, pattern_matches};
+pub use matcher::{WindowMatcher, WindowMode, pattern_matches};
 use monitor::MonitorSelector;
 pub use monitor::ReportedMonitor;
 pub use node::Direction;
-use node::WindowId;
-pub use node::{ContainerId, LimitObservation, LimitUpdate, WindowMetadata, WorkspaceId};
+pub(crate) use node::WindowId;
+pub use node::{
+    AttributeValue, ContainerId, InitialWindowObservation, LimitObservation, LimitUpdate,
+    PartialWindowMetadata, WindowAttributes, WindowHookFields, WindowHookPlatformFields,
+    WindowMetadata, WindowSnapshot, WorkspaceId,
+};
 pub(crate) use partition_tree::{PartitionTreeConfig, SplitMode, TreeLayoutNode};
 pub use preferred_layout::PreferredLayouts;
 use preferred_layout::{PreferredMaster, PreferredScrolling, PreferredTiling, PreferredWorkspace};

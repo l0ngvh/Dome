@@ -23,7 +23,7 @@ async fn enter_limited_fullscreen(owner: &mut CoreCompositor) -> WindowHandle {
         .await;
     assert_eq!(
         owner.scene.logical().unwrap().windows[&id].display_mode,
-        DisplayMode::Fullscreen
+        Some(DisplayMode::Fullscreen)
     );
     assert!(owner.windows.take_placements().contains(&(id, AREA)));
     id
@@ -146,7 +146,7 @@ async fn limit_change_and_mode_cycle_restart_submission_after_local_centering() 
         assert_eq!(owner.windows.frame(id), CENTERED);
         owner.windows.take_placements();
 
-        for expected_mode in [DisplayMode::Tiling, DisplayMode::Fullscreen] {
+        for expected_mode in [Some(DisplayMode::Tiling), Some(DisplayMode::Fullscreen)] {
             owner
                 .action(Action::Toggle {
                     target: ToggleTarget::Fullscreen,

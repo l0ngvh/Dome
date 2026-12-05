@@ -369,6 +369,13 @@ mod tests {
                 ..WindowMatcher::default()
             }
         }
+        fn hook_fields(&self) -> dome_core::WindowHookFields {
+            dome_core::WindowHookFields {
+                title: Some(self.0.clone()),
+                application: None,
+                platform: None,
+            }
+        }
     }
 
     #[test]
@@ -605,9 +612,12 @@ mod tests {
             for (index, title) in ["First", "Second", "Third"].into_iter().enumerate() {
                 handle.insert_window(
                     WindowHandle::new((index + 1) as isize),
-                    Box::new(InputTitle(title.to_owned())),
+                    dome_core::WindowSnapshot {
+                        metadata: Box::new(InputTitle(title.to_owned())),
+                        is_fullscreen: false,
+                        limits: dome_core::SnapshotSizeLimits::default(),
+                    },
                     PixelRect::new(0, 0, 300, 200),
-                    false,
                 );
             }
             handle.set_focus(WindowHandle::new(1));

@@ -1,3 +1,4 @@
+use crate::platform::macos::window_server::AttributeOutcome;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -8,11 +9,11 @@ use dome_core::{
 use tokio::time::Instant;
 
 use super::{
-    AREA, CompositorHarness, INITIAL, PROCESS_ID, observed_window, primary_monitor, tiled_windows,
+    AREA, CompositorHarness, INITIAL, PROCESS_ID, displayed_entry, observed_window,
+    primary_monitor, representation, tiled_windows,
 };
 use crate::action::{Action, FocusTarget, ToggleTarget};
 use crate::platform::macos::appkit::tests::ShellCommand;
-use crate::platform::macos::overlays::scene::overlay_placements;
 use crate::platform::macos::window_server::acquire_observed_window;
 use crate::platform::macos::window_server::{
     AppObservation, NativeFullscreenObservation, SimulatedWindowServer, WindowNotification,
@@ -69,17 +70,50 @@ fn secondary_monitor(x: i32, scale: f64) -> ReportedMonitor<Logical> {
     }
 }
 
-fn project(
-    harness: &mut CompositorHarness,
-    scene: &mut OverlayScene<dome_core::Logical>,
-) -> crate::platform::macos::overlays::OverlayPlacements {
+fn project(harness: &mut CompositorHarness, scene: &mut OverlayScene<Logical>) {
     scene.replace_logical_state(harness.latest.clone());
     for command in harness.take_presentations() {
         if let ShellCommand::NativePresentation(update) = command {
             scene.update_native_appearance(update);
         }
     }
-    overlay_placements(&harness.latest, scene)
+}
+
+/// Returns the mirror representation of a window that a monitor currently displays.
+fn displayed_mirror(
+    scene: &OverlayScene<Logical>,
+    id: WindowHandle,
+) -> Option<&NativeRepresentation<Logical>> {
+    displayed_entry(scene, id)?;
+    representation(scene, id)
+        .filter(|representation| matches!(representation, NativeRepresentation::Mirror { .. }))
+}
+
+/// Returns the native corner radius of a displayed tile that the scene shows through its real
+/// window.
+fn real_tile_radius(
+    scene: &OverlayScene<Logical>,
+    id: WindowHandle,
+) -> Option<FractionalLength<Logical>> {
+    let appearance = scene.native_appearance(&id)?;
+    (matches!(
+        displayed_entry(scene, id),
+        Some(WorkspaceEntry::Tiling { .. })
+    ) && matches!(appearance.representation, NativeRepresentation::RealWindow))
+    .then_some(appearance.corner_radius)
+}
+
+/// Returns the fullscreen window that a monitor currently displays.
+fn displayed_fullscreen(scene: &OverlayScene<Logical>) -> Option<WindowHandle> {
+    scene
+        .logical()
+        .unwrap()
+        .monitors
+        .iter()
+        .find_map(|monitor| match monitor.layout {
+            dome_core::MonitorLayout::Fullscreen { window, .. } => Some(window),
+            dome_core::MonitorLayout::Tiled { .. } => None,
+        })
 }
 
 async fn two_windows() -> CompositorHarness {
@@ -127,36 +161,33 @@ async fn unfocused_visible_float_uses_a_mirror_with_its_border() {
             harness.clock();
 
             let mut scene = OverlayScene::new();
-            let drawing = project(&mut harness, &mut scene);
-            let mirror = &drawing.mirrors()[&first_window()];
-            assert_eq!(mirror.border().unwrap().id(), first_window());
+            project(&mut harness, &mut scene);
             assert!(matches!(
-                scene
-                    .native_appearance(&first_window())
-                    .unwrap()
-                    .representation,
-                NativeRepresentation::Mirror { floating: true, .. }
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Float { .. })
+            ));
+            assert!(matches!(
+                displayed_mirror(&scene, first_window()),
+                Some(NativeRepresentation::Mirror { floating: true, .. })
             ));
             assert_ne!(harness.windows.frame(first_window()), focused_frame);
 
             harness.notification(focus(first_window()));
             harness.clock();
-            let focused = project(&mut harness, &mut scene);
-            assert!(!focused.mirrors().contains_key(&first_window()));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, first_window()).is_none());
             assert_eq!(harness.windows.frame(first_window()), focused_frame);
 
             harness.notification(focus(second_window()));
             harness.clock();
-            let reparking = project(&mut harness, &mut scene);
-            assert!(reparking.mirrors().contains_key(&first_window()));
+            project(&mut harness, &mut scene);
+            assert!(matches!(
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Float { .. })
+            ));
+            assert!(displayed_mirror(&scene, first_window()).is_some());
             assert_ne!(harness.windows.frame(first_window()), focused_frame);
             harness.step();
-
-            assert!(
-                reparking.mirrors()[&first_window()]
-                    .border()
-                    .is_some_and(|border| border.id() == first_window())
-            );
             harness.shutdown();
         })
         .await;
@@ -175,19 +206,36 @@ async fn workspace_omission_and_return_publish_complete_float_and_real_window_pl
             });
             harness.step();
             let mut scene = OverlayScene::new();
-            assert!(!project(&mut harness, &mut scene).borders().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(matches!(
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Float { .. })
+            ));
+            assert!(matches!(
+                representation(&scene, first_window()),
+                Some(NativeRepresentation::RealWindow)
+            ));
 
             harness.handle().handle_action(workspace("other"));
             harness.step();
-            let hidden = project(&mut harness, &mut scene);
-            assert!(hidden.borders().is_empty());
-            assert!(hidden.mirrors().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(
+                [first_window(), second_window()]
+                    .iter()
+                    .all(|id| displayed_entry(&scene, *id).is_none())
+            );
 
             harness.handle().handle_action(workspace("0"));
             harness.step();
-            let restored = project(&mut harness, &mut scene);
-            assert!(!restored.borders().is_empty());
-            assert!(scene.native_appearance(&first_window()).is_some());
+            project(&mut harness, &mut scene);
+            assert!(matches!(
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Float { .. })
+            ));
+            assert!(matches!(
+                representation(&scene, first_window()),
+                Some(NativeRepresentation::RealWindow)
+            ));
             assert!(!harness.windows.minimized(first_window()));
             harness.shutdown();
         })
@@ -211,15 +259,22 @@ async fn native_focus_reparks_a_selected_float_without_changing_logical_selectio
             let mut scene = OverlayScene::new();
             harness.update_native_focus(Some(first_window()));
             harness.clock();
-            let focused = project(&mut harness, &mut scene);
-            assert!(!focused.mirrors().contains_key(&first_window()));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, first_window()).is_none());
 
             harness.update_native_focus(Some(second_window()));
             harness.clock();
-            let unfocused = project(&mut harness, &mut scene);
-            let mirror = &unfocused.mirrors()[&first_window()];
-            assert_eq!(mirror.source_size(), displayed.size());
-            assert!(mirror.is_floating());
+            project(&mut harness, &mut scene);
+            let Some(NativeRepresentation::Mirror {
+                source_size,
+                floating,
+                ..
+            }) = displayed_mirror(&scene, first_window())
+            else {
+                panic!("the unfocused float is mirrored");
+            };
+            assert_eq!(*source_size, displayed.size());
+            assert!(*floating);
             assert_ne!(harness.windows.frame(first_window()), displayed);
             assert_eq!(
                 harness.windows.frame(first_window()).size(),
@@ -229,8 +284,8 @@ async fn native_focus_reparks_a_selected_float_without_changing_logical_selectio
 
             harness.update_native_focus(Some(first_window()));
             harness.clock();
-            let refocused = project(&mut harness, &mut scene);
-            assert!(!refocused.mirrors().contains_key(&first_window()));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, first_window()).is_none());
             assert_eq!(harness.windows.frame(first_window()), displayed);
             assert_eq!(harness.latest.selected_window, Some(first_window()));
             harness.shutdown();
@@ -281,18 +336,26 @@ async fn tiled_mirror_uses_core_crop_parks_source_and_tracks_monitor_bounds_and_
                 })
                 .expect("scrolling layout publishes a clipped tile");
             let mut scene = OverlayScene::new();
-            let drawing = project(&mut harness, &mut scene);
-            let mirror = &drawing.mirrors()[&mirrored];
-            assert_eq!(mirror.source_size(), rectangle.size());
+            project(&mut harness, &mut scene);
+            let Some(NativeRepresentation::Mirror {
+                source,
+                source_size,
+                scale,
+                ..
+            }) = displayed_mirror(&scene, mirrored)
+            else {
+                panic!("the clipped tile is mirrored");
+            };
+            assert_eq!(*source_size, rectangle.size());
             assert_eq!(
-                mirror.source().x.value(),
-                f64::from(visible.x().value() - rectangle.x().value())
+                source.x().value(),
+                visible.x().value() - rectangle.x().value()
             );
             assert_eq!(
-                mirror.source().y.value(),
-                f64::from(visible.y().value() - rectangle.y().value())
+                source.y().value(),
+                visible.y().value() - rectangle.y().value()
             );
-            assert_eq!(mirror.scale(), 2.0);
+            assert_eq!(*scale, 2.0);
             assert_ne!(harness.windows.frame(mirrored).position(), rectangle.position());
             assert_eq!(harness.windows.frame(mirrored).size(), rectangle.size());
 
@@ -303,15 +366,20 @@ async fn tiled_mirror_uses_core_crop_parks_source_and_tracks_monitor_bounds_and_
                 scaled_primary.handle,
             );
             harness.step();
-            assert_eq!(project(&mut harness, &mut scene).mirrors()[&mirrored].scale(), 1.5);
+            project(&mut harness, &mut scene);
+            let Some(NativeRepresentation::Mirror { scale, .. }) = displayed_mirror(&scene, mirrored)
+            else {
+                panic!("the rescaled tile stays mirrored");
+            };
+            assert_eq!(*scale, 1.5);
 
             harness.handle().apply_monitors(
                 vec![scaled_primary.clone(), secondary_monitor(2400, 2.0)],
                 scaled_primary.handle,
             );
             harness.step();
-            let separated = project(&mut harness, &mut scene);
-            assert!(!separated.mirrors().contains_key(&mirrored));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, mirrored).is_none());
             assert_eq!(harness.windows.frame(mirrored), rectangle);
             harness.shutdown();
         })
@@ -363,7 +431,8 @@ async fn core_clipping_drives_the_tiled_mirror_decision_matrix() {
                 })
                 .expect("Core publishes a bottom-clipped tile");
             let mut scene = OverlayScene::new();
-            assert!(!project(&mut harness, &mut scene).mirrors().contains_key(&ordinary_edge));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, ordinary_edge).is_none());
 
             harness.handle().handle_action(Action::Focus {
                 target: FocusTarget::Down,
@@ -379,7 +448,8 @@ async fn core_clipping_drives_the_tiled_mirror_decision_matrix() {
                     _ => None,
                 })
                 .expect("Core publishes a top-clipped tile after scrolling to the lower window");
-            assert!(project(&mut harness, &mut scene).mirrors().contains_key(&top_clipped));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, top_clipped).is_some());
 
             let ids = [first_window(), second_window(), WindowHandle::new(43)];
             harness.shutdown();
@@ -418,7 +488,8 @@ async fn core_clipping_drives_the_tiled_mirror_decision_matrix() {
                 })
                 .expect("Core publishes a horizontally clipped tile");
             let mut scene = OverlayScene::new();
-            assert!(project(&mut harness, &mut scene).mirrors().contains_key(&crossing));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, crossing).is_some());
 
             let center = rectangle.x().value() + rectangle.width().value() as i32 / 2;
             let mut adjacent = secondary_monitor(center, 2.0);
@@ -428,14 +499,16 @@ async fn core_clipping_drives_the_tiled_mirror_decision_matrix() {
                 .handle()
                 .apply_monitors(vec![primary.clone(), adjacent], primary.handle);
             harness.step();
-            assert!(project(&mut harness, &mut scene).mirrors().contains_key(&crossing));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, crossing).is_some());
 
             harness.handle().apply_monitors(
                 vec![primary.clone(), secondary_monitor(2400, 2.0)],
                 primary.handle,
             );
             harness.step();
-            assert!(!project(&mut harness, &mut scene).mirrors().contains_key(&crossing));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, crossing).is_none());
             assert_eq!(harness.windows.frame(crossing), rectangle);
 
             harness.shutdown();
@@ -479,19 +552,22 @@ async fn clipped_tile_recrops_and_reparks_on_native_focus() {
                 .apply_layout_source("return { Primary = { ['0'] = { layout = 'scrolling', columns = { { children = { { title = 'Document 41' }, { title = 'Document 42' }, { title = 'Document 43' }, { title = 'Document 44' } } } } } } }");
 
             let mut scene = OverlayScene::new();
-            assert!(project(&mut harness, &mut scene).mirrors().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(ids.iter().all(|id| displayed_mirror(&scene, *id).is_none()));
             harness.handle().handle_action(Action::Focus {
                 target: FocusTarget::Down,
             });
             harness.step();
-            let initial = project(&mut harness, &mut scene);
-            let (&clipped, mirror) = initial
-                .mirrors()
+            project(&mut harness, &mut scene);
+            let (clipped, initial_source) = ids
                 .iter()
-                .next()
+                .find_map(|id| match displayed_mirror(&scene, *id) {
+                    Some(NativeRepresentation::Mirror { source, .. }) => Some((*id, *source)),
+                    _ => None,
+                })
                 .unwrap_or_else(|| panic!("a clipped tile: {:?}", harness.latest.monitors[0].layout));
-            let initial_source = mirror.source();
-            let full_rectangle = tiled_windows(&harness.latest.monitors[0].layout).iter()
+            let full_rectangle = tiled_windows(&harness.latest.monitors[0].layout)
+                .iter()
                 .find_map(|(id, entry)| match entry {
                     WorkspaceEntry::Tiling { rectangle, .. } if *id == clipped => Some(*rectangle),
                     _ => None,
@@ -501,23 +577,33 @@ async fn clipped_tile_recrops_and_reparks_on_native_focus() {
 
             harness.update_native_focus(Some(clipped));
             harness.clock();
-            assert!(!project(&mut harness, &mut scene).mirrors().contains_key(&clipped));
+            project(&mut harness, &mut scene);
+            assert!(displayed_mirror(&scene, clipped).is_none());
             assert_eq!(harness.windows.frame(clipped), full_rectangle);
             harness.update_native_focus(None);
             harness.clock();
-            assert_eq!(project(&mut harness, &mut scene).mirrors()[&clipped].source(), initial_source);
+            project(&mut harness, &mut scene);
+            assert!(matches!(
+                displayed_mirror(&scene, clipped),
+                Some(NativeRepresentation::Mirror { source, .. }) if *source == initial_source
+            ));
             assert_eq!(harness.windows.frame(clipped), parked);
 
             harness.handle().handle_action(Action::Focus {
                 target: FocusTarget::Up,
             });
             harness.step();
-            assert!(project(&mut harness, &mut scene).mirrors().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(ids.iter().all(|id| displayed_mirror(&scene, *id).is_none()));
             harness.handle().handle_action(Action::Focus {
                 target: FocusTarget::Down,
             });
             harness.step();
-            assert_eq!(project(&mut harness, &mut scene).mirrors()[&clipped].source(), initial_source);
+            project(&mut harness, &mut scene);
+            assert!(matches!(
+                displayed_mirror(&scene, clipped),
+                Some(NativeRepresentation::Mirror { source, .. }) if *source == initial_source
+            ));
             assert_eq!(harness.windows.frame(clipped), parked);
 
             let hidden = first_window();
@@ -536,16 +622,14 @@ async fn clipped_tile_recrops_and_reparks_on_native_focus() {
                     .all(|(id, _)| *id != hidden),
                 "Core omits a tile whose visible region is empty"
             );
-            let hidden_drawing = project(&mut harness, &mut scene);
-            assert!(!hidden_drawing.mirrors().contains_key(&hidden));
-            assert!(hidden_drawing.borders().iter().all(|border| border.id() != hidden));
+            project(&mut harness, &mut scene);
+            assert!(displayed_entry(&scene, hidden).is_none());
             assert_ne!(harness.windows.frame(hidden), hidden_rectangle);
 
             harness.update_native_focus(Some(hidden));
             harness.clock();
-            let focused_hidden = project(&mut harness, &mut scene);
-            assert!(!focused_hidden.mirrors().contains_key(&hidden));
-            assert!(focused_hidden.borders().iter().all(|border| border.id() != hidden));
+            project(&mut harness, &mut scene);
+            assert!(displayed_entry(&scene, hidden).is_none());
             assert_ne!(harness.windows.frame(hidden), hidden_rectangle);
 
             for _ in 0..2 {
@@ -564,18 +648,17 @@ async fn clipped_tile_recrops_and_reparks_on_native_focus() {
                     _ => None,
                 })
                 .expect("Core publishes the restored tile with a visible region");
-            let restored = project(&mut harness, &mut scene);
+            project(&mut harness, &mut scene);
             assert_eq!(harness.latest.selected_window, Some(hidden));
             assert_eq!(harness.windows.frame(hidden), restored_rectangle);
-            assert!(!restored.mirrors().contains_key(&hidden));
-            assert!(restored.borders().iter().any(|border| border.id() == hidden));
+            assert!(real_tile_radius(&scene, hidden).is_some());
             harness.shutdown();
         })
         .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn empty_primary_work_area_preserves_monitor_bounds_scale_and_cocoa_projection() {
+async fn empty_primary_work_area_preserves_monitor_bounds_and_scale() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut primary = primary_monitor();
@@ -593,23 +676,23 @@ async fn empty_primary_work_area_preserves_monitor_bounds_scale_and_cocoa_projec
             )
             .await;
             let mut scene = OverlayScene::new();
-            let drawing = project(&mut harness, &mut scene);
+            project(&mut harness, &mut scene);
+            let published = scene.logical().unwrap();
+            let monitor = |handle| {
+                published
+                    .monitors
+                    .iter()
+                    .find(|monitor| monitor.handle == handle)
+                    .unwrap()
+            };
 
-            assert_eq!(harness.latest.focused_monitor, primary.handle);
-            assert!(harness.latest.monitors[0].work_area.is_empty());
-            assert_eq!(harness.latest.monitors[0].bounds, primary.bounds);
-            assert_eq!(drawing.border_displays()[&primary.handle].scale(), 1.5);
-            assert_eq!(drawing.border_displays()[&secondary.handle].scale(), 2.0);
-            assert_eq!(
-                drawing.border_displays()[&secondary.handle].bounds(),
-                secondary.bounds
-            );
-            assert_eq!(
-                drawing.tiling()[&secondary.handle].cocoa_frame().origin.y,
-                100.5
-            );
-            assert!(drawing.borders().is_empty());
-            assert!(drawing.mirrors().is_empty());
+            assert_eq!(published.focused_monitor, primary.handle);
+            assert!(monitor(primary.handle).work_area.is_empty());
+            assert_eq!(monitor(primary.handle).bounds, primary.bounds);
+            assert_eq!(monitor(primary.handle).scale, Some(1.5));
+            assert_eq!(monitor(secondary.handle).scale, Some(2.0));
+            assert_eq!(monitor(secondary.handle).bounds, secondary.bounds);
+            assert!(published.windows.is_empty());
             harness.shutdown();
         })
         .await;
@@ -698,7 +781,8 @@ async fn native_fullscreen_admission_keeps_fallback_radius_after_exit() {
             ));
             harness.step();
             let mut scene = OverlayScene::new();
-            assert!(project(&mut harness, &mut scene).borders().is_empty());
+            project(&mut harness, &mut scene);
+            assert_eq!(displayed_fullscreen(&scene), Some(first_window()));
 
             harness.notification(WindowNotification::NativeFullscreen(
                 NativeFullscreenObservation::new(
@@ -717,14 +801,10 @@ async fn native_fullscreen_admission_keeps_fallback_radius_after_exit() {
                 ),
             ));
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::new(16.0)
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::new(16.0))
             );
             harness.shutdown();
         })
@@ -732,7 +812,7 @@ async fn native_fullscreen_admission_keeps_fallback_radius_after_exit() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn rejected_admission_and_invalid_movement_publish_no_window_or_radius() {
+async fn non_settable_completion_is_tracked_but_unmanaged_by_default() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let windows = SimulatedWindowServer::new(&[(first_window(), INITIAL)]);
@@ -751,7 +831,7 @@ async fn rejected_admission_and_invalid_movement_publish_no_window_or_radius() {
             harness.take_presentations();
 
             let mut rejected = observed_window(first_window(), INITIAL);
-            rejected.size_settable = false;
+            rejected.size_settable = Some(false);
             rejected.corner_radius = Some(FractionalLength::new(8.0));
             acquire_observed_window(
                 &harness.server,
@@ -765,16 +845,11 @@ async fn rejected_admission_and_invalid_movement_publish_no_window_or_radius() {
             harness.step();
 
             let mut scene = OverlayScene::new();
-            let drawing = project(&mut harness, &mut scene);
+            project(&mut harness, &mut scene);
             assert!(!harness.latest.windows.contains_key(&first_window()));
-            assert!(scene.native_appearance(&first_window()).is_none());
-            assert!(
-                drawing
-                    .borders()
-                    .iter()
-                    .all(|border| border.id() != first_window())
-            );
-            assert!(!drawing.mirrors().contains_key(&first_window()));
+            assert!(harness.server.contains_window(first_window()));
+            assert!(scene.native_appearance(&first_window()).is_some());
+            assert!(displayed_entry(&scene, first_window()).is_none());
             assert_eq!(harness.windows.frame(first_window()), INITIAL);
             harness.shutdown();
         })
@@ -790,11 +865,11 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
             harness.notification(focus(first_window()));
             harness.step();
             let mut scene = OverlayScene::new();
-            let initial = project(&mut harness, &mut scene);
-            assert!(initial.borders().iter().any(|border| {
-                border.id() == first_window()
-                    && border.corner_radius() == FractionalLength::new(16.0)
-            }));
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::new(16.0))
+            );
 
             let mut observation =
                 observed_window(first_window(), harness.windows.frame(first_window()));
@@ -807,12 +882,18 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 harness.now(),
             )));
             harness.step();
-            let drawing = project(&mut harness, &mut scene);
-            assert!(drawing.borders().iter().any(|border| {
-                border.id() == first_window()
-                    && border.corner_radius() == FractionalLength::new(4.0)
-                    && border.is_highlighted()
-            }));
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::new(4.0))
+            );
+            assert!(matches!(
+                displayed_entry(&scene, first_window()),
+                Some(WorkspaceEntry::Tiling {
+                    is_highlighted: true,
+                    ..
+                })
+            ));
             assert_eq!(harness.latest.selected_window, Some(first_window()));
 
             let mut missing =
@@ -826,14 +907,10 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 harness.now(),
             )));
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::new(4.0)
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::new(4.0))
             );
 
             harness.advance(Duration::from_millis(210));
@@ -851,14 +928,10 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                     app: inventory(invalid, harness.now()),
                 });
                 harness.step();
-                assert!(
-                    project(&mut harness, &mut scene)
-                        .borders()
-                        .iter()
-                        .any(|border| {
-                            border.id() == first_window()
-                                && border.corner_radius() == FractionalLength::new(4.0)
-                        }),
+                project(&mut harness, &mut scene);
+                assert_eq!(
+                    real_tile_radius(&scene, first_window()),
+                    Some(FractionalLength::new(4.0)),
                     "{missing} observation changed the published radius"
                 );
             }
@@ -869,19 +942,20 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 app: inventory(zero, harness.now()),
             });
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::ZERO
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::ZERO)
             );
 
             harness.handle().handle_action(workspace("other"));
             harness.step();
-            assert!(project(&mut harness, &mut scene).borders().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(
+                [first_window(), second_window()]
+                    .iter()
+                    .all(|id| displayed_entry(&scene, *id).is_none())
+            );
             harness.advance(Duration::from_millis(210));
             let mut hidden = observed_window(first_window(), harness.windows.frame(first_window()));
             hidden.corner_radius = Some(FractionalLength::new(8.0));
@@ -890,36 +964,33 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 harness.now(),
             )));
             harness.step();
-            assert!(project(&mut harness, &mut scene).borders().is_empty());
+            project(&mut harness, &mut scene);
+            assert!(
+                [first_window(), second_window()]
+                    .iter()
+                    .all(|id| displayed_entry(&scene, *id).is_none())
+            );
             harness.handle().handle_action(workspace("0"));
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::ZERO
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::ZERO)
             );
 
             harness.advance(Duration::from_millis(210));
             harness.windows.minimize_externally(first_window());
             let mut minimized =
                 observed_window(first_window(), harness.windows.frame(first_window()));
-            minimized.minimized = Some(true);
+            minimized.minimized = AttributeOutcome::Value(true);
             harness.notification(WindowNotification::AppWindows(inventory(
                 minimized,
                 harness.now(),
             )));
             harness.step();
             assert!(harness.latest.windows[&first_window()].minimized);
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .all(|border| border.id() != first_window())
-            );
+            project(&mut harness, &mut scene);
+            assert!(displayed_entry(&scene, first_window()).is_none());
             let mut ignored =
                 observed_window(first_window(), harness.windows.frame(first_window()));
             ignored.corner_radius = Some(FractionalLength::new(2.0));
@@ -934,14 +1005,10 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 harness.now(),
             )));
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::ZERO
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::ZERO)
             );
 
             harness.notification(WindowNotification::NativeFullscreen(
@@ -955,7 +1022,8 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 ),
             ));
             harness.step();
-            assert!(project(&mut harness, &mut scene).borders().is_empty());
+            project(&mut harness, &mut scene);
+            assert_eq!(displayed_fullscreen(&scene), Some(first_window()));
             for (position, size) in [
                 (
                     None,
@@ -982,9 +1050,10 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 harness.step();
                 assert_eq!(
                     harness.latest.windows[&first_window()].display_mode,
-                    dome_core::DisplayMode::Fullscreen
+                    Some(dome_core::DisplayMode::Fullscreen)
                 );
-                assert!(project(&mut harness, &mut scene).borders().is_empty());
+                project(&mut harness, &mut scene);
+                assert_eq!(displayed_fullscreen(&scene), Some(first_window()));
             }
             harness.notification(WindowNotification::NativeFullscreen(
                 NativeFullscreenObservation::new(
@@ -1000,14 +1069,10 @@ async fn accepted_radius_changes_reach_real_scene_without_losing_focus() {
                 ),
             ));
             harness.step();
-            assert!(
-                project(&mut harness, &mut scene)
-                    .borders()
-                    .iter()
-                    .any(|border| {
-                        border.id() == first_window()
-                            && border.corner_radius() == FractionalLength::ZERO
-                    })
+            project(&mut harness, &mut scene);
+            assert_eq!(
+                real_tile_radius(&scene, first_window()),
+                Some(FractionalLength::ZERO)
             );
 
             harness.notification(WindowNotification::WindowRemoved(first_window()));

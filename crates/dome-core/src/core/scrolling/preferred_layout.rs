@@ -153,7 +153,12 @@ impl<U: crate::UnitKind> ScrollingStrategy<U> {
                     width: Some(column.width),
                     children: Self::column_windows(hub, column.container)
                         .into_iter()
-                        .map(|window_id| hub.windows.get(window_id).metadata.to_window_matcher())
+                        .map(|window_id| {
+                            hub.windows
+                                .get(window_id)
+                                .require_metadata()
+                                .to_window_matcher()
+                        })
                         .collect(),
                 })
                 .collect(),

@@ -1560,9 +1560,9 @@ fn save_layout_writes_each_window_as_own_matcher_in_its_pane() {
       ["primary"] = {
         ["0"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w0" },
-          },
+          } },
         },
       },
     }
@@ -1578,13 +1578,13 @@ fn save_layout_writes_each_window_as_own_matcher_in_its_pane() {
       ["primary"] = {
         ["0"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w0" },
-          },
-          secondary = {
+          } },
+          secondary = { display = "tiling", children = {
             { title = "w1" },
             { title = "w2" },
-          },
+          } },
         },
       },
     }
@@ -1598,9 +1598,9 @@ fn save_layout_writes_each_window_as_own_matcher_in_its_pane() {
       ["primary"] = {
         ["0"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w0" },
-          },
+          } },
         },
       },
     }
@@ -1700,9 +1700,9 @@ fn save_layout_writes_floats_and_fullscreens_from_live_metadata() {
       ["primary"] = {
         ["0"] = {
           layout = "master",
-          master = {
+          master = { display = "tiling", children = {
             { title = "w1" },
-          },
+          } },
           float = {
             { title = "w0" },
             { title = "f2" },
@@ -5305,7 +5305,7 @@ fn unminimize_fullscreen_window_keeps_float_display_mode() {
     let restored = dome.publish(dome.now());
     assert_eq!(
         restored.state.windows[&floating].display_mode,
-        crate::publication::DisplayMode::Float
+        Some(crate::publication::DisplayMode::Float)
     );
     assert_eq!(
         fullscreen_window(&restored.state.monitors[0].layout),

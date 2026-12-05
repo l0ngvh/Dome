@@ -45,7 +45,8 @@ impl AXApp {
     }
 
     pub(super) fn refresh_enhanced_ui(&self) {
-        let settable = is_attribute_settable(&self.element, &kAXEnhancedUserInterfaceAttribute());
+        let settable = is_attribute_settable(&self.element, &kAXEnhancedUserInterfaceAttribute())
+            .unwrap_or(false);
         self.can_set_enhanced_ui.store(settable, Ordering::Relaxed);
     }
 
@@ -76,7 +77,7 @@ impl AXApp {
     pub(super) fn new(pid: i32, app_name: Option<String>, bundle_id: Option<String>) -> Self {
         let element = unsafe { AXUIElement::new_application(pid) };
         let can_set_enhanced_ui =
-            is_attribute_settable(&element, &kAXEnhancedUserInterfaceAttribute());
+            is_attribute_settable(&element, &kAXEnhancedUserInterfaceAttribute()).unwrap_or(false);
         Self {
             element,
             pid,
@@ -107,12 +108,14 @@ impl AXApp {
         })
     }
 
-    /// Returns `true` if the window's parent is the app element itself (i.e. a
-    /// top-level window, not a sheet or child panel).
-    fn is_root_window(&self, window_element: &AXUIElement) -> bool {
+    fn read_root_window(&self, window_element: &AXUIElement) -> Option<bool> {
         match get_attribute::<AXUIElement>(window_element, &kAXParentAttribute()) {
-            Err(_) => true,
-            Ok(parent) => CFEqual(Some(&*parent), Some(&*self.element)),
+            Err(AXError::Other(
+                objc2_application_services::AXError::NoValue
+                | objc2_application_services::AXError::AttributeUnsupported,
+            )) => Some(true),
+            Err(_) => None,
+            Ok(parent) => Some(CFEqual(Some(&*parent), Some(&*self.element))),
         }
     }
 
@@ -222,18 +225,19 @@ impl AXWindow {
         true
     }
 
-    pub(super) fn read_minimized(&self) -> Result<bool> {
-        Ok(get_attribute::<CFBoolean>(&self.element, &kAXMinimizedAttribute())?.as_bool())
-    }
-
-    pub(super) fn is_minimized(&self) -> Option<bool> {
-        self.read_minimized().inspect_err(|error| {
-            if matches!(error.downcast_ref::<AXError>(), Some(AXError::InvalidUIElement | AXError::Other(objc2_application_services::AXError::NoValue))) {
-                tracing::debug!(window_handle = %dome_core::WindowHandle::new(self.cg_id as isize), process_id = self.pid(), operation = "read_minimized", reason = "value_unavailable_or_retired", %error, "Native minimization unavailable");
-            } else {
-                tracing::warn!(window_handle = %dome_core::WindowHandle::new(self.cg_id as isize), process_id = self.pid(), operation = "read_minimized", %error, "Native minimization read failed");
+    pub(super) fn read_minimized_outcome(
+        &self,
+    ) -> crate::platform::macos::window_server::AttributeOutcome<bool> {
+        match get_attribute::<CFBoolean>(&self.element, &kAXMinimizedAttribute()) {
+            Ok(value) => {
+                crate::platform::macos::window_server::AttributeOutcome::Value(value.as_bool())
             }
-        }).ok()
+            Err(AXError::Other(
+                objc2_application_services::AXError::NoValue
+                | objc2_application_services::AXError::AttributeUnsupported,
+            )) => crate::platform::macos::window_server::AttributeOutcome::ReportedAbsent,
+            Err(_) => crate::platform::macos::window_server::AttributeOutcome::MessagingFailure,
+        }
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(window_handle = %dome_core::WindowHandle::new(self.cg_id as isize), process_id = self.pid(), operation = "set_frame"))]
@@ -314,32 +318,32 @@ impl AXWindow {
         get_size(&self.element)
     }
 
-    pub(super) fn read_role(&self) -> Option<String> {
-        get_attribute::<CFString>(&self.element, &kAXRoleAttribute())
-            .ok()
-            .map(|role| role.to_string())
+    pub(super) fn read_role(
+        &self,
+    ) -> crate::platform::macos::window_server::AttributeOutcome<String> {
+        read_string_outcome(&self.element, &kAXRoleAttribute())
     }
 
-    pub(super) fn read_subrole(&self) -> Option<String> {
-        get_attribute::<CFString>(&self.element, &kAXSubroleAttribute())
-            .ok()
-            .map(|subrole| subrole.to_string())
+    pub(super) fn read_subrole(
+        &self,
+    ) -> crate::platform::macos::window_server::AttributeOutcome<String> {
+        read_string_outcome(&self.element, &kAXSubroleAttribute())
     }
 
-    pub(super) fn is_root_window(&self) -> bool {
-        self.app.is_root_window(&self.element)
+    pub(super) fn read_root_window(&self) -> Option<bool> {
+        self.app.read_root_window(&self.element)
     }
 
-    pub(super) fn is_position_settable(&self) -> bool {
-        is_attribute_settable(&self.element, &kAXPositionAttribute())
+    pub(super) fn read_position_settable(&self) -> Option<bool> {
+        is_attribute_settable(&self.element, &kAXPositionAttribute()).ok()
     }
 
-    pub(super) fn is_size_settable(&self) -> bool {
-        is_attribute_settable(&self.element, &kAXSizeAttribute())
+    pub(super) fn read_size_settable(&self) -> Option<bool> {
+        is_attribute_settable(&self.element, &kAXSizeAttribute()).ok()
     }
 
-    pub(super) fn is_main_settable(&self) -> bool {
-        is_attribute_settable(&self.element, &kAXMainAttribute())
+    pub(super) fn read_main_settable(&self) -> Option<bool> {
+        is_attribute_settable(&self.element, &kAXMainAttribute()).ok()
     }
 
     fn new(element: CFRetained<AXUIElement>, cg_id: CGWindowID, app: Arc<AXApp>) -> Self {
@@ -418,6 +422,22 @@ impl AXWindow {
     }
     pub(super) fn read_close_button_frame(&self) -> Option<Dimension<Logical>> {
         read_close_button_frame(&self.element)
+    }
+}
+
+fn read_string_outcome(
+    element: &AXUIElement,
+    attribute: &CFString,
+) -> crate::platform::macos::window_server::AttributeOutcome<String> {
+    match get_attribute::<CFString>(element, attribute) {
+        Ok(value) => {
+            crate::platform::macos::window_server::AttributeOutcome::Value(value.to_string())
+        }
+        Err(AXError::Other(
+            objc2_application_services::AXError::NoValue
+            | objc2_application_services::AXError::AttributeUnsupported,
+        )) => crate::platform::macos::window_server::AttributeOutcome::ReportedAbsent,
+        Err(_) => crate::platform::macos::window_server::AttributeOutcome::MessagingFailure,
     }
 }
 

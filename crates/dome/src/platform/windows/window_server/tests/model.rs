@@ -56,6 +56,7 @@ struct ExternalWindow {
     resists_geometry: bool,
     resists_show_cmd: bool,
     maximum_size: Option<(u32, u32)>,
+    elevated: bool,
     constraints: dome_core::LimitObservation<Physical>,
 }
 
@@ -131,6 +132,9 @@ impl SimulatedWindowServer {
                     class: None,
                     aumid: None,
                     app_name: None,
+                    style: 0,
+                    ex_style: 0,
+                    is_owned: false,
                 },
                 corner_radius: dome_core::FractionalLength::ZERO,
                 constraints: window.constraints,
@@ -145,6 +149,49 @@ impl SimulatedWindowServer {
             .borrow_mut()
             .observations
             .insert(window.id, window);
+    }
+
+    pub(in crate::platform::windows::window_server) fn set_visible(
+        &self,
+        id: WindowHandle,
+        visible: bool,
+    ) {
+        let state = self.state.borrow();
+        let native = state.windows.get(&id).expect("unknown simulated window");
+        let mut observation = self.observation(&state, id, native);
+        drop(state);
+        observation.state.visible = visible;
+        self.set_observation(observation);
+    }
+
+    pub(in crate::platform::windows::window_server) fn set_minimized(
+        &self,
+        id: WindowHandle,
+        minimized: bool,
+    ) {
+        let mut state = self.state.borrow_mut();
+        state
+            .windows
+            .get_mut(&id)
+            .expect("unknown simulated window")
+            .minimized = minimized;
+        let native = state.windows.get(&id).unwrap();
+        let mut observation = self.observation(&state, id, native);
+        observation.state.minimized = minimized;
+        state.observations.insert(id, observation);
+    }
+
+    pub(in crate::platform::windows::window_server) fn set_cloaked(
+        &self,
+        id: WindowHandle,
+        cloaked: bool,
+    ) {
+        let state = self.state.borrow();
+        let native = state.windows.get(&id).expect("unknown simulated window");
+        let mut observation = self.observation(&state, id, native);
+        drop(state);
+        observation.state.cloaked = cloaked;
+        self.set_observation(observation);
     }
 
     fn hold_read<T>(
@@ -215,6 +262,7 @@ impl SimulatedWindowServer {
             .ok_or_else(|| anyhow::anyhow!("window unavailable"))?;
         Ok(super::super::WindowRead {
             observation: self.observation(&state, id, window),
+            elevated: window.elevated,
             rectangle: window.frame,
             monitor: window.monitor,
             placement_context: state
@@ -235,6 +283,19 @@ impl SimulatedWindowServer {
         &self,
     ) -> Vec<(WindowHandle, PixelRect<Physical>)> {
         std::mem::take(&mut self.state.borrow_mut().placements)
+    }
+
+    pub(in crate::platform::windows::window_server) fn set_elevated(
+        &self,
+        id: WindowHandle,
+        elevated: bool,
+    ) {
+        self.state
+            .borrow_mut()
+            .windows
+            .get_mut(&id)
+            .expect("unknown simulated window")
+            .elevated = elevated;
     }
 
     pub(in crate::platform::windows::window_server) fn set_maximum_size(
@@ -297,6 +358,7 @@ impl SimulatedWindowServer {
                 resists_geometry: false,
                 resists_show_cmd: false,
                 maximum_size: None,
+                elevated: false,
                 constraints: dome_core::LimitObservation::default(),
             },
         );
@@ -389,8 +451,36 @@ impl WindowOperations for SimulatedWindowServer {
         self.state.borrow().windows.keys().copied().collect()
     }
 
-    fn is_root(&self, window: WindowHandle) -> bool {
-        self.state.borrow().windows.contains_key(&window)
+    fn observe_gate(&self, window: WindowHandle) -> super::super::observations::GateObservation {
+        let state = self.state.borrow();
+        let Some(external) = state.windows.get(&window) else {
+            return super::super::observations::GateObservation {
+                id: window,
+                pid: 0,
+                message_only: false,
+                state: super::super::observations::NativeWindowState {
+                    visible: false,
+                    minimized: false,
+                    cloaked: false,
+                    is_root: false,
+                    style: 0,
+                    extended_style: 0,
+                },
+                rect: PixelRect::new(0, 0, 0, 0),
+            };
+        };
+        let observation = self.observation(&state, window, external);
+        super::super::observations::GateObservation {
+            id: window,
+            pid: observation.pid,
+            message_only: false,
+            state: observation.state,
+            rect: external.frame,
+        }
+    }
+
+    fn is_window(&self, id: WindowHandle) -> bool {
+        self.state.borrow().windows.contains_key(&id)
     }
 
     fn set_position(&self, id: WindowHandle, order: WindowOrder, frame: PixelRect<Physical>) {
@@ -420,7 +510,18 @@ impl WindowOperations for SimulatedWindowServer {
         rectangle: PixelRect<Physical>,
         _landing_dpi: u32,
         context: super::super::PlacementContext,
-    ) -> anyhow::Result<()> {
+    ) -> super::super::NativeWindowResult<()> {
+        let state = self.state.borrow();
+        let window = state
+            .windows
+            .get(&id)
+            .ok_or(super::super::NativeWindowFailure::InvalidWindowHandle)?;
+        if !window.readable {
+            return Err(inconclusive(anyhow::anyhow!(
+                "placement refused by simulation"
+            )));
+        }
+        drop(state);
         assert_eq!(
             context,
             self.state
@@ -434,14 +535,13 @@ impl WindowOperations for SimulatedWindowServer {
         Ok(())
     }
 
-    fn activate(&self, id: WindowHandle) -> anyhow::Result<()> {
+    fn activate(&self, id: WindowHandle) -> super::super::NativeWindowResult<()> {
         self.submitted(Some(id), "activate");
         let mut state = self.state.borrow_mut();
-        if state
-            .windows
-            .get(&id)
-            .is_some_and(|window| !window.minimized)
-        {
+        let Some(window) = state.windows.get(&id) else {
+            return Err(super::super::NativeWindowFailure::InvalidWindowHandle);
+        };
+        if !window.minimized {
             state.focused = Some(id);
         }
         Ok(())
@@ -470,90 +570,134 @@ impl WindowOperations for SimulatedWindowServer {
         }
     }
 
-    async fn read_window(&self, id: WindowHandle) -> anyhow::Result<super::super::WindowRead> {
-        if let Some(read) = take_held_read(&self.held_window_reads, id) {
-            return complete_held_read(read).await;
-        }
-        self.window_read(id)
+    async fn read_window(
+        &self,
+        id: WindowHandle,
+    ) -> super::super::NativeWindowResult<super::super::WindowRead> {
+        let result = if let Some(read) = take_held_read(&self.held_window_reads, id) {
+            complete_held_read(read).await
+        } else {
+            self.window_read(id)
+        };
+        classify_read_result(self, id, result)
     }
 
-    async fn read_title(&self, id: WindowHandle) -> anyhow::Result<Option<String>> {
-        if let Some(read) = take_held_read(&self.held_title_reads, id) {
-            return complete_held_read(read).await;
-        }
-        let state = self.state.borrow();
-        state
-            .windows
-            .get(&id)
-            .filter(|window| window.readable)
-            .map(|_| Some("simulated window".into()))
-            .ok_or_else(|| anyhow::anyhow!("window unavailable"))
+    async fn read_title(
+        &self,
+        id: WindowHandle,
+    ) -> super::super::NativeWindowResult<Option<String>> {
+        let result = if let Some(read) = take_held_read(&self.held_title_reads, id) {
+            complete_held_read(read).await
+        } else {
+            let state = self.state.borrow();
+            state
+                .windows
+                .get(&id)
+                .filter(|window| window.readable)
+                .map(|_| Some("simulated window".into()))
+                .ok_or_else(|| anyhow::anyhow!("window unavailable"))
+        };
+        classify_read_result(self, id, result)
     }
 
     async fn read_constraints(
         &self,
         id: WindowHandle,
-    ) -> anyhow::Result<dome_core::LimitObservation<Physical>> {
+    ) -> super::super::NativeWindowResult<dome_core::LimitObservation<Physical>> {
         self.constraint_reads.borrow_mut().push(id);
-        if let Some(read) = take_held_read(&self.held_constraint_reads, id) {
-            return complete_held_read(read).await;
-        }
-        let state = self.state.borrow();
-        state
-            .windows
-            .get(&id)
-            .filter(|window| window.readable)
-            .map(|window| window.constraints)
-            .ok_or_else(|| anyhow::anyhow!("window unavailable"))
+        let result = if let Some(read) = take_held_read(&self.held_constraint_reads, id) {
+            complete_held_read(read).await
+        } else {
+            let state = self.state.borrow();
+            state
+                .windows
+                .get(&id)
+                .filter(|window| window.readable)
+                .map(|window| window.constraints)
+                .ok_or_else(|| anyhow::anyhow!("window unavailable"))
+        };
+        classify_read_result(self, id, result)
     }
 
     async fn read_placement(
         &self,
         id: WindowHandle,
-    ) -> anyhow::Result<(
+    ) -> super::super::NativeWindowResult<(
         super::super::PlacementObservation,
         dome_core::LimitObservation<Physical>,
     )> {
-        if let Some(read) = take_held_read(&self.held_placement_reads, id) {
-            return complete_held_read(read).await;
-        }
+        let result = if let Some(read) = take_held_read(&self.held_placement_reads, id) {
+            complete_held_read(read).await
+        } else {
+            let state = self.state.borrow();
+            state
+                .windows
+                .get(&id)
+                .filter(|window| window.readable)
+                .ok_or_else(|| anyhow::anyhow!("window unavailable"))
+                .map(|window| {
+                    let placement = if window.minimized {
+                        super::super::PlacementObservation::Minimized
+                    } else {
+                        super::super::PlacementObservation::Visible {
+                            rect: window.frame,
+                            monitor: window.monitor,
+                            corner_radius: dome_core::FractionalLength::ZERO,
+                        }
+                    };
+                    (placement, window.constraints)
+                })
+        };
+        classify_read_result(self, id, result)
+    }
+
+    fn set_z_order(
+        &self,
+        id: WindowHandle,
+        order: WindowOrder,
+    ) -> super::super::NativeWindowResult<()> {
+        self.submitted(Some(id), "set_z_order");
         let state = self.state.borrow();
         let window = state
             .windows
             .get(&id)
-            .filter(|window| window.readable)
-            .ok_or_else(|| anyhow::anyhow!("window unavailable"))?;
-        let placement = if window.minimized {
-            super::super::PlacementObservation::Minimized
-        } else {
-            super::super::PlacementObservation::Visible {
-                rect: window.frame,
-                monitor: window.monitor,
-                corner_radius: dome_core::FractionalLength::ZERO,
-            }
-        };
-        Ok((placement, window.constraints))
-    }
-
-    fn set_z_order(&self, id: WindowHandle, order: WindowOrder) {
-        self.submitted(Some(id), "set_z_order");
+            .ok_or(super::super::NativeWindowFailure::InvalidWindowHandle)?;
+        if !window.readable {
+            return Err(inconclusive(anyhow::anyhow!(
+                "z-order write refused by simulation"
+            )));
+        }
+        drop(state);
         self.state.borrow_mut().order(id, order);
+        Ok(())
     }
 
-    fn is_topmost(&self, id: WindowHandle) -> Option<bool> {
+    fn is_topmost(&self, id: WindowHandle) -> super::super::NativeWindowResult<bool> {
         let state = self.state.borrow();
-        state
+        let window = state
             .windows
-            .contains_key(&id)
-            .then(|| state.topmost.contains(&id))
+            .get(&id)
+            .ok_or(super::super::NativeWindowFailure::InvalidWindowHandle)?;
+        if !window.readable {
+            return Err(inconclusive(anyhow::anyhow!(
+                "topmost read refused by simulation"
+            )));
+        }
+        Ok(state.topmost.contains(&id))
     }
 
-    fn move_offscreen(&self, id: WindowHandle) {
+    fn move_offscreen(&self, id: WindowHandle) -> super::super::NativeWindowResult<()> {
         self.submitted(Some(id), "hide");
         let mut state = self.state.borrow_mut();
-        let Some(window) = state.windows.get_mut(&id) else {
-            return;
-        };
+        let window = state
+            .windows
+            .get_mut(&id)
+            .ok_or(super::super::NativeWindowFailure::InvalidWindowHandle)?;
+        if !window.readable {
+            return Err(inconclusive(anyhow::anyhow!(
+                "offscreen write refused by simulation"
+            )));
+        }
         if !window.resists_geometry {
             window.frame = PixelRect::from_pixels(
                 OFFSCREEN_POS,
@@ -565,9 +709,10 @@ impl WindowOperations for SimulatedWindowServer {
         state.topmost.retain(|window| *window != id);
         state.normal.retain(|window| *window != id);
         state.normal.push(id);
+        Ok(())
     }
 
-    fn show_cmd(&self, id: WindowHandle, command: ShowCmd) -> anyhow::Result<()> {
+    fn show_cmd(&self, id: WindowHandle, command: ShowCmd) -> super::super::NativeWindowResult<()> {
         self.submitted(
             Some(id),
             match command {
@@ -579,19 +724,21 @@ impl WindowOperations for SimulatedWindowServer {
         let window = state
             .windows
             .get_mut(&id)
-            .ok_or_else(|| anyhow::anyhow!("missing window"))?;
+            .ok_or(super::super::NativeWindowFailure::InvalidWindowHandle)?;
         if window.resists_show_cmd {
-            anyhow::bail!("show_cmd refused by simulation");
+            return Err(inconclusive(anyhow::anyhow!(
+                "show_cmd refused by simulation"
+            )));
         }
         window.minimized = matches!(command, ShowCmd::Minimize);
         Ok(())
     }
 
-    fn close(&self, id: WindowHandle) -> anyhow::Result<()> {
+    fn close(&self, id: WindowHandle) -> super::super::NativeWindowResult<()> {
         self.submitted(Some(id), "close");
         let mut state = self.state.borrow_mut();
         if !state.windows.contains_key(&id) {
-            anyhow::bail!("missing window");
+            return Err(super::super::NativeWindowFailure::InvalidWindowHandle);
         }
         state.windows.remove(&id);
         state.topmost.retain(|window| *window != id);
@@ -622,6 +769,21 @@ impl WindowOperations for SimulatedWindowServer {
     fn remove_tab(&self, id: WindowHandle) {
         self.submitted(Some(id), "remove_tab");
     }
+}
+
+fn inconclusive(error: anyhow::Error) -> super::super::NativeWindowFailure {
+    super::super::NativeWindowFailure::Inconclusive(error)
+}
+
+fn classify_read_result<T>(
+    server: &SimulatedWindowServer,
+    window: WindowHandle,
+    result: anyhow::Result<T>,
+) -> super::super::NativeWindowResult<T> {
+    if !server.is_window(window) {
+        return Err(super::super::NativeWindowFailure::InvalidWindowHandle);
+    }
+    result.map_err(inconclusive)
 }
 
 fn take_held_read<T>(

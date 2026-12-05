@@ -167,7 +167,7 @@ fn emit_matcher_list(matchers: &[WindowMatcher], level: usize) -> String {
 fn emit_pane(pane: &PaneConfig, level: usize) -> String {
     let array = emit_matcher_list(&pane.children, level);
     match pane.display {
-        PaneDisplay::Tiled => array,
+        PaneDisplay::Tiling => format!("{{ display = \"tiling\", children = {array} }}"),
         PaneDisplay::Tabbed => format!("{{ display = \"tabbed\", children = {array} }}"),
     }
 }

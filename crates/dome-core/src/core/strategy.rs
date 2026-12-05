@@ -5,6 +5,7 @@ use crate::core::MonitorSelector;
 use crate::core::TilingConfig;
 use crate::core::hub::HubAccess;
 use crate::core::master::MasterStrategy;
+use crate::core::matcher::WindowMode;
 use crate::core::node::{
     Child, Constraints, ContainerId, Dimension, Direction, DisplayMode, FractionalLength, Length,
     LimitObservation, PixelRect, WindowId, WorkspaceId,
@@ -229,6 +230,18 @@ pub(super) trait TilingStrategy<U: crate::UnitKind>: std::fmt::Debug {
         window_id: WindowId,
         now: Instant,
     ) -> DisplayMode<U>;
+
+    /// Changes one attached window's arrangement membership without removing its
+    /// workspace focus entry. `fallback_float_border_box` is used when the source
+    /// mode has no rectangle to preserve.
+    fn change_window_mode(
+        &mut self,
+        hub: &mut HubAccess<U>,
+        window_id: WindowId,
+        target: WindowMode,
+        fallback_float_border_box: PixelRect<U>,
+        now: Instant,
+    );
 
     fn detach_container(
         &mut self,

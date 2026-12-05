@@ -1,3 +1,4 @@
+use crate::platform::macos::window_server::AttributeOutcome;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ async fn movement_and_inventory_routes_report_native_minimization() {
                 harness.advance(Duration::from_millis(210));
                 harness.windows.minimize_externally(id);
                 let mut observation = observed_window(id, AREA);
-                observation.minimized = Some(true);
+                observation.minimized = AttributeOutcome::Value(true);
                 let notification = match route {
                     0 => immediate(id, None, Some(true), harness.now()),
                     1 => WindowNotification::PostMovementGeometryObserved {
@@ -352,7 +353,7 @@ async fn suppressed_inventory_and_missing_geometry_do_not_submit_or_transition()
             harness.windows.take_submissions();
             harness.windows.minimize_externally(id);
             let mut minimized = observed_window(id, AREA);
-            minimized.minimized = Some(true);
+            minimized.minimized = AttributeOutcome::Value(true);
             harness.notification(WindowNotification::AppWindows(inventory(
                 minimized.clone(),
                 harness.now(),
@@ -501,7 +502,7 @@ async fn unknown_minimization_evidence_does_not_restore_until_inventory_is_compl
             harness.windows.minimize_externally(id);
             harness.advance(Duration::from_millis(210));
             let mut observation = observed_window(id, AREA);
-            observation.minimized = Some(true);
+            observation.minimized = AttributeOutcome::Value(true);
             harness.notification(WindowNotification::AllWindows(SystemObservation {
                 apps: vec![inventory(observation, harness.now())],
                 terminated_pids: vec![],
@@ -520,7 +521,7 @@ async fn unknown_minimization_evidence_does_not_restore_until_inventory_is_compl
             }
             harness.windows.unminimize(id).unwrap();
             let mut restored = observed_window(id, INITIAL);
-            restored.minimized = Some(false);
+            restored.minimized = AttributeOutcome::Value(false);
             harness.notification(WindowNotification::AllWindows(SystemObservation {
                 apps: vec![inventory(restored, harness.now())],
                 terminated_pids: vec![],

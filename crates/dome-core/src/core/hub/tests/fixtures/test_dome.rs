@@ -14,8 +14,9 @@ use crate::test_harness::{RecordingKeymap, TestEffects, TestOwner};
 use crate::tests::fixtures::configuration::config_source;
 use crate::tests::fixtures::window_labels::WindowLabels;
 use crate::{
-    ContainerId, CoreHandle, LimitObservation, Logical, MonitorHandle, PixelRect, ReportedMonitor,
-    UnitKind, WindowHandle, WindowMatcher, WindowMetadata, WorkspaceId,
+    AttributeValue, ContainerId, CoreHandle, InitialWindowObservation, LimitObservation, Logical,
+    MonitorHandle, PartialWindowMetadata, PixelRect, ReportedMonitor, UnitKind, WindowAttributes,
+    WindowHandle, WindowMatcher, WindowMetadata, WorkspaceId,
 };
 
 /// Synchronous Core fixture. Inputs queue until the next read or time change,
@@ -49,6 +50,19 @@ impl TestDome<Logical> {
 
     pub(crate) fn with_primary_work_area(config: &str, work_area: PixelRect<Logical>) -> Self {
         Self::boot(config, None, work_area)
+    }
+
+    /// Admit a window with caller-supplied metadata and process the admission, so its
+    /// detected hook has finished before the next input.
+    pub(crate) fn open_raw_hooked(
+        &mut self,
+        label: &str,
+        metadata: Box<dyn WindowMetadata>,
+    ) -> WindowHandle {
+        let id = self.window_labels.insert(label);
+        self.insert_window_metadata(id, metadata, PRIMARY_WORK_AREA);
+        self.step();
+        id
     }
 }
 
@@ -136,6 +150,57 @@ impl<U: UnitKind> TestDome<U> {
         update
     }
 
+    pub(crate) fn reserve_window_handle(&mut self, label: &str) -> WindowHandle {
+        self.window_labels.insert(label)
+    }
+
+    pub(crate) fn track_window(&mut self, id: WindowHandle, title: &str) {
+        self.track_window_with_border_box(id, title, Some(PixelRect::new(0, 0, 40, 20)));
+    }
+
+    /// Track a window while preserving the platform's distinction between a known
+    /// first-sight rectangle and one that was unavailable.
+    pub(crate) fn track_window_with_border_box(
+        &mut self,
+        id: WindowHandle,
+        title: &str,
+        first_sight_border_box: Option<PixelRect<U>>,
+    ) {
+        let initial = InitialWindowObservation {
+            first_sight_border_box,
+            metadata: PartialWindowMetadata {
+                title: Some(title.to_owned()),
+                macos_role: Some(AttributeValue::Value("AXWindow".to_owned())),
+                macos_subrole: Some(AttributeValue::Value("AXStandardWindow".to_owned())),
+            },
+        };
+        self.handle.track_window(id, initial);
+    }
+
+    pub(crate) fn complete_window_attributes(
+        &mut self,
+        id: WindowHandle,
+        title: &str,
+        is_fullscreen: bool,
+    ) {
+        let attributes = WindowAttributes {
+            metadata: self.metadata(title),
+            is_fullscreen,
+            is_root: None,
+            elevated: None,
+            native_fullscreen: None,
+        };
+        self.handle.complete_window_attributes(id, attributes);
+    }
+
+    pub(crate) fn metadata(&self, title: &str) -> Box<dyn WindowMetadata> {
+        Box::new(TestMetadata {
+            title: Some(title.to_owned()),
+            process: None,
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn open(&mut self, window: TestWindow<U>) -> WindowHandle {
         let id = self.window_labels.insert(&window.label);
         self.insert_window(id, window);
@@ -151,9 +216,40 @@ impl<U: UnitKind> TestDome<U> {
         let metadata = TestMetadata {
             title: Some(window.title),
             process: None,
+            ..Default::default()
         };
-        self.handle
-            .insert_window(id, Box::new(metadata), window.frame, false);
+        self.insert_window_metadata(id, Box::new(metadata), window.frame);
+    }
+
+    fn insert_window_metadata(
+        &mut self,
+        id: WindowHandle,
+        metadata: Box<dyn WindowMetadata>,
+        frame: PixelRect<U>,
+    ) {
+        self.handle.insert_window(
+            id,
+            crate::WindowSnapshot {
+                metadata,
+                is_fullscreen: false,
+                limits: crate::SnapshotSizeLimits::default(),
+            },
+            frame,
+        );
+    }
+
+    /// Admit a window and process the admission, so its detected hook has finished
+    /// before the next input.
+    pub(crate) fn open_hooked(&mut self, window: TestWindow<U>) -> WindowHandle {
+        let id = self.open(window);
+        self.step();
+        id
+    }
+
+    pub(crate) fn open_hooked_focused(&mut self, window: TestWindow<U>) -> WindowHandle {
+        let id = self.open_hooked(window);
+        self.focus(id);
+        id
     }
 
     /// Admit a window, then intentionally select it at the current processing time.
@@ -330,6 +426,23 @@ impl<U: UnitKind> TestDome<U> {
         self.handle.set_window_title(id, title.to_owned());
     }
 
+    pub(crate) fn set_role_and_subrole(
+        &mut self,
+        id: WindowHandle,
+        role: Option<&str>,
+        subrole: Option<&str>,
+    ) {
+        self.handle.set_window_role(
+            id,
+            role.map_or(AttributeValue::Absent, |value| {
+                AttributeValue::Value(value.to_owned())
+            }),
+            subrole.map_or(AttributeValue::Absent, |value| {
+                AttributeValue::Value(value.to_owned())
+            }),
+        );
+    }
+
     pub(crate) fn handle(&self) -> CoreHandle<U> {
         self.handle.clone()
     }
@@ -364,6 +477,10 @@ impl<U: UnitKind> TestDome<U> {
 
     pub(crate) fn set_fullscreen(&mut self, id: WindowHandle) {
         self.handle.set_fullscreen(id, false);
+    }
+
+    pub(crate) fn observe_fullscreen(&mut self, id: WindowHandle, value: bool) {
+        self.handle.set_window_fullscreen_observation(id, value);
     }
 
     pub(crate) fn set_fullscreen_after_restore(&mut self, id: WindowHandle) {
@@ -459,7 +576,11 @@ impl<U: UnitKind> TestDome<U> {
     }
 
     /// The layout of the monitor showing the workspace, or `None` when no monitor shows it.
-    fn shown_layout(&mut self, monitor: MonitorHandle, name: &str) -> Option<MonitorLayout<U>> {
+    pub(crate) fn shown_layout(
+        &mut self,
+        monitor: MonitorHandle,
+        name: &str,
+    ) -> Option<MonitorLayout<U>> {
         self.step();
         let workspace = self
             .latest
@@ -694,10 +815,103 @@ pub(crate) fn is_tiled<U: UnitKind>(
     )
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct TestMetadata {
     pub(crate) title: Option<String>,
     pub(crate) process: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) subrole: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WindowsTestMetadata {
+    pub(crate) title: Option<String>,
+    pub(crate) process: String,
+    pub(crate) style: u32,
+    pub(crate) ex_style: u32,
+}
+
+impl std::fmt::Display for WindowsTestMetadata {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.title.as_deref().unwrap_or(""))
+    }
+}
+
+impl WindowMetadata for WindowsTestMetadata {
+    fn app_name(&self) -> Option<String> {
+        None
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    fn set_title(&mut self, title: String) {
+        self.title = Some(title);
+    }
+
+    fn clone_box(&self) -> Box<dyn WindowMetadata> {
+        Box::new(self.clone())
+    }
+
+    fn matches_window_matcher(&self, matcher: &WindowMatcher) -> bool {
+        if matcher.app.is_some()
+            || matcher.bundle_id.is_some()
+            || matcher.class.is_some()
+            || matcher.aumid.is_some()
+        {
+            return false;
+        }
+        if let Some(pattern) = matcher.process.as_deref()
+            && !crate::core::pattern_matches(pattern, &self.process)
+        {
+            return false;
+        }
+        if let Some(pattern) = matcher.title.as_deref()
+            && !self
+                .title
+                .as_deref()
+                .is_some_and(|title| crate::core::pattern_matches(pattern, title))
+        {
+            return false;
+        }
+        matcher.process.is_some() || matcher.title.is_some()
+    }
+
+    fn to_window_matcher(&self) -> WindowMatcher {
+        WindowMatcher {
+            title: self.title.clone(),
+            process: Some(self.process.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn hook_fields(&self) -> crate::WindowHookFields {
+        crate::WindowHookFields {
+            title: self.title.clone(),
+            application: None,
+            platform: Some(crate::WindowHookPlatformFields::Windows {
+                process: self.process.clone(),
+                process_path: None,
+                class: None,
+                aumid: None,
+                style: self.style,
+                ex_style: self.ex_style,
+                is_owned: false,
+            }),
+        }
+    }
+}
+
+impl Default for TestMetadata {
+    fn default() -> Self {
+        Self {
+            title: None,
+            process: None,
+            role: Some("AXWindow".to_owned()),
+            subrole: Some("AXStandardWindow".to_owned()),
+        }
+    }
 }
 
 impl std::fmt::Display for TestMetadata {
@@ -755,6 +969,101 @@ impl WindowMetadata for TestMetadata {
             title: self.title.clone(),
             process: self.process.clone(),
             ..Default::default()
+        }
+    }
+
+    fn hook_fields(&self) -> crate::WindowHookFields {
+        crate::WindowHookFields {
+            title: self.title.clone(),
+            application: None,
+            platform: Some(crate::WindowHookPlatformFields::Macos {
+                bundle_id: None,
+                role: self
+                    .role
+                    .clone()
+                    .map_or(crate::AttributeValue::Absent, |value| {
+                        crate::AttributeValue::Value(value)
+                    }),
+                subrole: self
+                    .subrole
+                    .clone()
+                    .map_or(crate::AttributeValue::Absent, |value| {
+                        crate::AttributeValue::Value(value)
+                    }),
+                position_settable: Some(true),
+                size_settable: Some(true),
+                main_settable: Some(true),
+            }),
+        }
+    }
+
+    fn set_macos_role(
+        &mut self,
+        role: crate::AttributeValue<String>,
+        subrole: crate::AttributeValue<String>,
+    ) -> bool {
+        let role = match role {
+            crate::AttributeValue::Value(value) => Some(value),
+            crate::AttributeValue::Absent => None,
+        };
+        let subrole = match subrole {
+            crate::AttributeValue::Value(value) => Some(value),
+            crate::AttributeValue::Absent => None,
+        };
+        if self.role == role && self.subrole == subrole {
+            return false;
+        }
+        self.role = role;
+        self.subrole = subrole;
+        true
+    }
+}
+
+/// Metadata whose macOS role and subrole the detected default unmanages.
+#[derive(Debug, Clone)]
+pub(crate) struct NonStandardRoleMetadata {
+    pub(crate) title: Option<String>,
+}
+
+impl std::fmt::Display for NonStandardRoleMetadata {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.title.as_deref().unwrap_or(""))
+    }
+}
+
+impl WindowMetadata for NonStandardRoleMetadata {
+    fn app_name(&self) -> Option<String> {
+        None
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    fn set_title(&mut self, title: String) {
+        self.title = Some(title);
+    }
+
+    fn clone_box(&self) -> Box<dyn WindowMetadata> {
+        Box::new(self.clone())
+    }
+
+    fn matches_window_matcher(&self, _matcher: &WindowMatcher) -> bool {
+        false
+    }
+
+    fn to_window_matcher(&self) -> WindowMatcher {
+        WindowMatcher {
+            title: self.title.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn hook_fields(&self) -> crate::WindowHookFields {
+        crate::WindowHookFields {
+            title: self.title.clone(),
+            application: None,
+            platform: None,
         }
     }
 }

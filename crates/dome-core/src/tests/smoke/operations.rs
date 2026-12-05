@@ -86,7 +86,6 @@ pub(super) fn initial_tiling(strategy: SmokeStrategy) -> TilingConfig {
             maximum_width: SizeConstraint::Pixels(Length::new(0)),
             maximum_height: SizeConstraint::Pixels(Length::new(0)),
         },
-        ignore: Vec::new(),
     }
 }
 

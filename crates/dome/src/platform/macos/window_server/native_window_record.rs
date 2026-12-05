@@ -7,6 +7,7 @@ use super::window_operations::WindowOperations;
 pub(super) struct NativeWindowRecord {
     pub(super) process_id: i32,
     pub(super) application: Rc<dyn WindowOperations>,
+    pub(super) attributes_ready: bool,
 }
 
 impl NativeWindowRecord {
@@ -14,6 +15,7 @@ impl NativeWindowRecord {
         Self {
             process_id,
             application,
+            attributes_ready: false,
         }
     }
 }

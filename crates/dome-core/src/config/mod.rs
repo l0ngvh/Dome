@@ -47,13 +47,13 @@ impl LogLevel {
 }
 
 #[cfg(target_os = "macos")]
-const BUNDLED_IGNORE: &str = include_str!("../../../../resources/ignore/macos.lua");
+const BUNDLED_DETECTED_UNMANAGE: &str = include_str!("../../../../resources/ignore/macos.lua");
 
 #[cfg(target_os = "windows")]
-const BUNDLED_IGNORE: &str = include_str!("../../../../resources/ignore/windows.lua");
+const BUNDLED_DETECTED_UNMANAGE: &str = include_str!("../../../../resources/ignore/windows.lua");
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const BUNDLED_IGNORE: &str = "return {}";
+const BUNDLED_DETECTED_UNMANAGE: &str = "return {}";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
@@ -66,10 +66,14 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    fn default_ignore() -> Vec<WindowMatcher> {
+    pub(crate) fn bundled_detected_unmanage() -> Vec<WindowMatcher> {
         let vm = lua::new_vm().expect("the bundled Lua VM must build");
-        lua::evaluate(&vm, "bundled ignore", BUNDLED_IGNORE)
-            .expect("bundled ignore rules must be valid Lua window matchers")
+        lua::evaluate(
+            &vm,
+            "bundled detected unmanage rules",
+            BUNDLED_DETECTED_UNMANAGE,
+        )
+        .expect("bundled detected unmanage rules must be valid Lua window matchers")
     }
 }
 
@@ -77,6 +81,8 @@ struct LoadedConfig {
     config: Config,
     keymaps: ModalKeymaps,
     reserved_area: mlua::Function,
+    on_window_detected: Option<mlua::Function>,
+    on_window_state_changed: Option<mlua::Function>,
 }
 
 impl LoadedConfig {
@@ -97,14 +103,7 @@ impl LoadedConfig {
             .set_name("default.lua")
             .eval_async()
             .await?;
-        let mut loaded = overrides::read_config(&user, &defaults, &mut LoadContext::new())?;
-        let floor = Config::default_ignore();
-        tracing::debug!(
-            operation = "load_config",
-            count = floor.len(),
-            "Applying built-in window-ignore floor"
-        );
-        loaded.config.tiling.ignore.extend(floor);
+        let loaded = overrides::read_config(&user, &defaults, &mut LoadContext::new())?;
         Ok(loaded)
     }
 }

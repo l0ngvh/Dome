@@ -44,14 +44,10 @@ pub(super) struct WindowControl {
     current_monitor: Option<MonitorHandle>,
     pub(super) native_minimized: bool,
     pub(super) native_fullscreen: bool,
+    recovery_rectangle: Option<PixelRect<Logical>>,
 }
 
 impl WindowControl {
-    pub(super) fn geometry_suppressed(&self, now: Instant) -> bool {
-        self.geometry_reports_suppressed_until
-            .is_some_and(|deadline| now < deadline)
-    }
-
     pub(super) fn enter_native_fullscreen(&mut self) -> bool {
         let was_minimized = self.native_minimized;
         self.native_fullscreen = true;
@@ -60,6 +56,11 @@ impl WindowControl {
 
     pub(super) fn exit_native_fullscreen(&mut self) {
         self.native_fullscreen = false;
+    }
+
+    fn geometry_suppressed(&self, now: Instant) -> bool {
+        self.geometry_reports_suppressed_until
+            .is_some_and(|deadline| now < deadline)
     }
 
     fn new(
@@ -86,6 +87,7 @@ impl WindowControl {
             current_monitor: None,
             native_minimized: false,
             native_fullscreen: false,
+            recovery_rectangle: None,
         }
     }
 
@@ -529,7 +531,8 @@ impl Compositor {
             return;
         }
         let source_event = match &notification {
-            WindowNotification::Acquired(_) => "acquired",
+            WindowNotification::Tracked(_) => "tracked",
+            WindowNotification::AttributesReady(_) => "attributes_ready",
             WindowNotification::ImmediateMovementObserved(_) => "immediate_movement_observed",
             WindowNotification::AppWindows(_) => "app_windows",
             WindowNotification::AllWindows(_) => "all_windows",
@@ -1068,6 +1071,61 @@ impl Compositor {
         self.learning_paused_at.is_some()
     }
 
+    fn release_management(&mut self, id: WindowHandle, state: &PublishedState<Logical>) {
+        let control = match self.controls.get_mut(&id) {
+            Some(c) => c,
+            None => return,
+        };
+        let needs_unminimize = control.hide_by_minimizing;
+        let recovery = control.recovery_rectangle;
+        let monitor_handle = control.current_monitor;
+
+        control.placement_target = Some(PlacementTarget::Uncontrolled {
+            rectangle: recovery.unwrap_or_else(|| {
+                control
+                    .accepted_placement
+                    .map(|p| p.rectangle())
+                    .unwrap_or_else(|| PixelRect::new(0, 0, 0, 0))
+            }),
+        });
+        control.pending_placement = None;
+        control.placement_attempts = 0;
+        control.hide_attempts = 0;
+        control.hide_by_minimizing = false;
+        control.recovery_rectangle = None;
+        control.presentation = NativeRepresentation::RealWindow;
+
+        self.send_presentation_for_control(id);
+
+        if !self.window_server.contains_window(id) {
+            return;
+        }
+
+        let monitor = monitor_handle
+            .and_then(|h| state.monitors.iter().find(|m| m.handle == h))
+            .or_else(|| {
+                state
+                    .monitors
+                    .iter()
+                    .find(|m| m.handle == state.focused_monitor)
+            });
+        let work_area = monitor.map(|m| m.system_work_area);
+
+        if let Some(rect) = recovery {
+            let area = work_area.unwrap_or(rect);
+            let rectangle = centered_position(area, rect.width(), rect.height());
+            tracing::debug!(window_handle = %id, operation = "management_release_restore",
+                ?recovery, ?rectangle, needs_unminimize, "Submitting restoration for released window");
+            if let Err(error) = self.window_server.restore_frame(id, rectangle) {
+                tracing::warn!(window_handle = %id, operation = "management_release_restore", %error, "Restoration failed");
+            }
+        }
+
+        if needs_unminimize && let Err(error) = self.window_server.unminimize(id) {
+            tracing::warn!(window_handle = %id, operation = "management_release_unminimize", %error, "Unminimize failed");
+        }
+    }
+
     fn receive_update(&mut self, update: DomeUpdate<Logical>, now: Instant) {
         let previous_destination = self
             .logical
@@ -1102,7 +1160,22 @@ impl Compositor {
             }
             let published = state.windows.get(&handle);
             let target = match published {
-                None => None,
+                None => {
+                    let was_managed = self.controls.get(&handle).is_some_and(|control| {
+                        matches!(
+                            control.placement_target,
+                            Some(PlacementTarget::Visible { .. })
+                                | Some(PlacementTarget::Hidden { .. })
+                        )
+                    });
+                    if was_managed && self.window_server.contains_window(handle) {
+                        let control = &self.controls[&handle];
+                        tracing::info!(window_handle = %handle, process_id = control.process_id, previous_target = ?control.placement_target, hide_by_minimizing = control.hide_by_minimizing, recovery_rectangle = ?control.recovery_rectangle, operation = "management_release", "Releasing managed placement for unmanaged window");
+                        self.release_management(handle, state);
+                        continue;
+                    }
+                    None
+                }
                 Some(window) if window.minimized => None,
                 Some(window) => {
                     let workspace = match window.workspace {
@@ -1286,6 +1359,22 @@ impl Compositor {
             if let Some(control) = self.controls.get_mut(&handle) {
                 let previous_target = control.placement_target;
                 let previous_pending = control.pending_placement;
+                if matches!(
+                    previous_target,
+                    Some(PlacementTarget::Uncontrolled { .. }) | None
+                ) && matches!(
+                    target,
+                    Some(PlacementTarget::Visible { .. }) | Some(PlacementTarget::Hidden { .. })
+                ) {
+                    control.recovery_rectangle = control
+                        .accepted_placement
+                        .filter(|placement| matches!(placement, PlacementObservation::Visible(_)))
+                        .map(|placement| placement.rectangle())
+                        .filter(|rectangle| {
+                            rectangle.width().value() > 0 && rectangle.height().value() > 0
+                        });
+                    tracing::debug!(window_handle = %handle, process_id = control.process_id, recovery_rectangle = ?control.recovery_rectangle, operation = "capture_recovery", "Recovery rectangle captured at management start");
+                }
                 control.set_placement_target(target);
                 if fullscreen.is_some() && !unchanged_fullscreen {
                     control.placement_attempts = 0;
@@ -1490,17 +1579,48 @@ impl Compositor {
     fn send_changes_to_core(&self, changes: Vec<WindowChange>) {
         for change in changes {
             match change {
-                WindowChange::Added {
-                    window,
-                    rect,
-                    borderless,
+                WindowChange::Tracked {
+                    window_id,
+                    first_sight_border_box,
+                    title,
                 } => {
-                    tracing::info!(window_handle = %window.id, process_id = window.pid, operation = "insert_window", rectangle = ?rect, borderless, result = "reporting", "Reporting window admission to Core");
-                    self.core_handle.insert_window(
+                    tracing::info!(window_handle = %window_id, operation = "track_window", result = "reporting", "Reporting window tracking to Core");
+                    self.core_handle.track_window(
+                        window_id,
+                        dome_core::InitialWindowObservation {
+                            first_sight_border_box,
+                            metadata: dome_core::PartialWindowMetadata {
+                                title,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                }
+                WindowChange::AttributesReady {
+                    mut window,
+                    is_fullscreen,
+                } => {
+                    window.metadata.position_settable = window.position_settable;
+                    window.metadata.size_settable = window.size_settable;
+                    window.metadata.main_settable = window.main_settable;
+                    let Some(role) = window.role.into_attribute_value() else {
+                        continue;
+                    };
+                    let Some(subrole) = window.subrole.into_attribute_value() else {
+                        continue;
+                    };
+                    window.metadata.role = Some(role);
+                    window.metadata.subrole = Some(subrole);
+                    tracing::info!(window_handle = %window.id, process_id = window.pid, operation = "complete_window_attributes", result = "reporting", "Reporting window attributes to Core");
+                    self.core_handle.complete_window_attributes(
                         window.id,
-                        Box::new(window.metadata),
-                        rect,
-                        borderless,
+                        dome_core::WindowAttributes {
+                            metadata: Box::new(window.metadata),
+                            is_fullscreen,
+                            is_root: window.is_root,
+                            elevated: None,
+                            native_fullscreen: window.native_fullscreen,
+                        },
                     );
                 }
                 // Core does not track corner radius, so there is nothing to forward.
@@ -1528,10 +1648,14 @@ impl Compositor {
                 } => {
                     tracing::info!(window_handle = %window_id, operation = "set_fullscreen", was_minimized, result = "reporting", "Reporting native fullscreen entry to Core");
                     self.core_handle.set_fullscreen(window_id, was_minimized);
+                    self.core_handle
+                        .set_window_fullscreen_observation(window_id, true);
                 }
                 WindowChange::ExitedNativeFullscreen(id) => {
                     tracing::info!(window_handle = %id, operation = "unset_fullscreen", result = "reporting", "Reporting native fullscreen exit to Core");
                     self.core_handle.unset_fullscreen(id);
+                    self.core_handle
+                        .set_window_fullscreen_observation(id, false);
                 }
                 WindowChange::Constraint {
                     window_id,
@@ -1544,6 +1668,21 @@ impl Compositor {
                 WindowChange::Title { window_id, title } => {
                     tracing::trace!(window_handle = %window_id, operation = "set_window_title", result = "reporting", "Reporting title to Core");
                     self.core_handle.set_window_title(window_id, title);
+                }
+                WindowChange::Role {
+                    window_id,
+                    role,
+                    subrole,
+                } => {
+                    tracing::trace!(window_handle = %window_id, ?role, ?subrole, operation = "set_window_role", result = "reporting", "Reporting role to Core");
+                    self.core_handle.set_window_role(window_id, role, subrole);
+                }
+                WindowChange::FullscreenObservation {
+                    window_id,
+                    is_fullscreen,
+                } => {
+                    self.core_handle
+                        .set_window_fullscreen_observation(window_id, is_fullscreen);
                 }
             }
         }
@@ -1648,7 +1787,7 @@ fn fullscreen_intent(
     window: WindowHandle,
 ) -> Option<FullscreenIntent> {
     let managed = state.windows.get(&window)?;
-    if managed.minimized || managed.display_mode != DisplayMode::Fullscreen {
+    if managed.minimized || managed.display_mode != Some(DisplayMode::Fullscreen) {
         return None;
     }
     let workspace = managed.workspace?;

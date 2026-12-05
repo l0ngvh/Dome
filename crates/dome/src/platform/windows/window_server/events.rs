@@ -64,26 +64,62 @@ impl NativeWindowServer {
             trace.stage("callback_owner_delivery", Some(*window));
         }
         let native = event.native();
+        if matches!(event, NativeEvent::WindowCreated(_)) && self.registry.borrow().contains(native)
+        {
+            self.retire_native(native);
+        }
         if matches!(
             event,
             NativeEvent::WindowCreated(_)
                 | NativeEvent::WindowShown(_)
                 | NativeEvent::WindowUncloaked(_)
-        ) && self.discover(native).is_none()
+                | NativeEvent::WindowRestored { .. }
+                | NativeEvent::LocationChanged { .. }
+                | NativeEvent::WindowFocused(..)
+        ) && !self.registry.borrow().contains(native)
         {
-            return;
+            self.register(native);
         }
+        let focus_notification = if let NativeEvent::WindowFocused(_, trace) = &event {
+            self.registry.borrow_mut().observe_focus(native, *trace)
+        } else {
+            None
+        };
         let Some(id) = self.registry.borrow_mut().consume(&event) else {
             tracing::trace!(window_handle = %native, source = ?event, reason = "unregistered", "Native event rejected");
             return;
         };
+        let was_reported = self.registry.borrow().is_reported(id);
+        if matches!(
+            event,
+            NativeEvent::WindowCreated(_)
+                | NativeEvent::WindowShown(_)
+                | NativeEvent::WindowUncloaked(_)
+                | NativeEvent::WindowRestored { .. }
+                | NativeEvent::WindowFocused(..)
+        ) && !self.promote_if_eligible(id)
+        {
+            return;
+        }
+        let promoted = !was_reported && self.registry.borrow().is_reported(id);
+        if promoted {
+            if let Some(notification) = self.registry.borrow_mut().take_applicable_focus(id) {
+                self.emit(notification);
+            }
+            self.observe(WindowEvent::WindowCreated(id), now);
+            return;
+        }
+        if let Some(notification) = focus_notification {
+            self.emit(notification);
+            return;
+        }
         if matches!(event, NativeEvent::WindowTitleChanged(_)) {
             let owner = self.owner.clone();
             tokio::task::spawn_local(async move {
                 let Some(server) = owner.upgrade() else {
                     return;
                 };
-                if let Ok(title) = server.read_title(id).await
+                if let Some(title) = server.read_title(id).await
                     && server.registry.borrow().eligible(id)
                 {
                     server.emit(WindowNotification::TitleChanged {
@@ -95,8 +131,8 @@ impl NativeWindowServer {
             return;
         }
         if matches!(&event, NativeEvent::LocationChanged { .. }) {
-            let eligible = { self.registry.borrow().eligible(id) };
-            if eligible {
+            let reported = { self.registry.borrow().is_reported(id) };
+            if reported {
                 self.emit(WindowNotification::ImmediateMovementObserved(
                     self.source.observe_movement(id, now),
                 ));
@@ -117,6 +153,19 @@ impl NativeWindowServer {
     pub(super) fn consume_elapsed_events(&self, now: Instant) {
         let events = self.events.borrow_mut().elapsed(now);
         for event in events {
+            if let WindowEvent::MovementSettled { window_id } = event
+                && !self.registry.borrow().is_reported(window_id)
+            {
+                if self.promote_if_eligible(window_id) {
+                    if let Some(notification) =
+                        self.registry.borrow_mut().take_applicable_focus(window_id)
+                    {
+                        self.emit(notification);
+                    }
+                    self.observe(WindowEvent::WindowCreated(window_id), now);
+                }
+                continue;
+            }
             self.observe(event, now);
         }
     }
@@ -199,13 +248,14 @@ async fn observe_event(
         WindowEvent::WindowCreated(id)
         | WindowEvent::WindowShown(id)
         | WindowEvent::WindowUncloaked(id) => {
-            let read = server.read_window(id).await.ok()?;
-            let notification = server.registry.borrow().complete(
+            let read = server.read_window(id).await?;
+            let notification = server.registry.borrow().complete_with_elevation(
                 read.observation,
                 read.rectangle,
                 read.monitor,
                 None,
                 read_started_at,
+                read.elevated,
             );
             if notification.is_some() {
                 server
@@ -219,13 +269,14 @@ async fn observe_event(
             window_id,
             observed_at,
         } => {
-            let read = server.read_window(window_id).await.ok()?;
-            let notification = server.registry.borrow().complete(
+            let read = server.read_window(window_id).await?;
+            let notification = server.registry.borrow().complete_with_elevation(
                 read.observation,
                 read.rectangle,
                 read.monitor,
                 Some(observed_at),
                 read_started_at,
+                read.elevated,
             );
             if notification.is_some() {
                 server
@@ -236,7 +287,7 @@ async fn observe_event(
             notification
         }
         WindowEvent::MovementSettled { window_id } | WindowEvent::WindowRestored { window_id } => {
-            let result = server.read_placement(window_id).await.ok();
+            let result = server.read_placement(window_id).await;
             server
                 .registry
                 .borrow()
@@ -257,7 +308,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn consume_every_old_location_event_observes_before_routing_even_during_drag() {
+    async fn raw_location_events_wait_until_settled_before_gating_inventory() {
         let windows = Rc::new(SimulatedWindowServer::new());
         let frame = dome_core::PixelRect::new(10, 20, 300, 200);
         let id = windows.spawn(frame);
@@ -274,12 +325,11 @@ mod tests {
                 now,
             );
             assert!(
-                matches!(received.try_recv().unwrap(), WindowNotification::ImmediateMovementObserved(observation) if observation.id == id && observation.rect == Some(frame))
-            );
-            assert!(
                 matches!(received.try_recv().unwrap(), WindowNotification::MovementStarted { window_id, dragging: false } if window_id == id)
             );
+            assert!(received.try_recv().is_err());
         }
+        assert!(!server.registry.borrow().is_reported(id));
         server.consume_event(NativeEvent::MoveSizeStart(id), now);
         assert!(
             matches!(received.try_recv().unwrap(), WindowNotification::MovementStarted { window_id, dragging: true } if window_id == id)
@@ -291,9 +341,6 @@ mod tests {
                     observed_at: old,
                 },
                 now,
-            );
-            assert!(
-                matches!(received.try_recv().unwrap(), WindowNotification::ImmediateMovementObserved(observation) if observation.id == id)
             );
             assert!(received.try_recv().is_err());
         }
@@ -309,6 +356,93 @@ mod tests {
             now,
         );
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inventory_window_is_gated_after_movement_settles() {
+        let windows = Rc::new(SimulatedWindowServer::new());
+        let id = windows.spawn(dome_core::PixelRect::new(10, 20, 300, 200));
+        let (server, _, mut received) = simulated_server(windows);
+        let now = Instant::now();
+
+        let native_tasks = tokio::task::LocalSet::new();
+        native_tasks
+            .run_until(async {
+                server.consume_event(
+                    NativeEvent::LocationChanged {
+                        hwnd_id: id,
+                        observed_at: now,
+                    },
+                    now,
+                );
+                assert!(
+                    matches!(received.try_recv().unwrap(), WindowNotification::MovementStarted { window_id, dragging: false } if window_id == id)
+                );
+                assert!(!server.registry.borrow().is_reported(id));
+
+                server.consume_elapsed_events(now + Duration::from_millis(100));
+                assert!(matches!(
+                    received.try_recv().unwrap(),
+                    WindowNotification::Tracked { window_id, .. } if window_id == id
+                ));
+            })
+            .await;
+        native_tasks.await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            WindowNotification::WindowObserved { window, .. } if window.id == id
+        ));
+        assert!(server.registry.borrow().is_reported(id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_sighting_focus_emits_tracking_before_focus() {
+        let windows = Rc::new(SimulatedWindowServer::new());
+        let id = windows.spawn(dome_core::PixelRect::new(10, 20, 300, 200));
+        windows.activate(id).unwrap();
+        let (server, _, mut received) = simulated_server(windows);
+        let trace = dome_core::core_handle::FocusTrace::new("test", Some(1234));
+
+        server.consume_event(NativeEvent::WindowFocused(id, trace), Instant::now());
+
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            WindowNotification::Tracked { window_id, .. } if window_id == id
+        ));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            WindowNotification::FocusChanged(window_id, observed_trace)
+                if window_id == id && observed_trace == trace
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn focus_retained_while_invisible_is_forwarded_after_show() {
+        let windows = Rc::new(SimulatedWindowServer::new());
+        let id = windows.spawn(dome_core::PixelRect::new(10, 20, 300, 200));
+        windows.set_visible(id, false);
+        windows.activate(id).unwrap();
+        let (server, _, mut received) = simulated_server(windows.clone());
+        let trace = dome_core::core_handle::FocusTrace::new("test", Some(1234));
+        let now = Instant::now();
+
+        server.consume_event(NativeEvent::WindowFocused(id, trace), now);
+        assert!(received.try_recv().is_err());
+        assert!(server.registry.borrow().contains(id));
+        assert!(!server.registry.borrow().is_reported(id));
+
+        windows.set_visible(id, true);
+        server.consume_event(NativeEvent::WindowShown(id), now);
+
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            WindowNotification::Tracked { window_id, .. } if window_id == id
+        ));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            WindowNotification::FocusChanged(window_id, observed_trace)
+                if window_id == id && observed_trace == trace
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -27,6 +27,11 @@ pub(super) struct NativeWindowRecord {
     pub(super) corner_radius: FractionalLength<Logical>,
     pub(super) presentation: NativeRepresentation<Physical>,
     pub(super) current_monitor: Option<MonitorHandle>,
+    pub(super) recovery_rectangle: Option<PixelRect<Physical>>,
+    pub(super) attributes_ready: bool,
+    /// Latest eligible visible work-area coverage observation. Suppressed geometry updates this
+    /// baseline so continued coverage after a Dome placement request is not mistaken for entry.
+    pub(super) observed_fullscreen: Option<bool>,
 }
 
 impl NativeWindowRecord {
@@ -48,6 +53,9 @@ impl NativeWindowRecord {
             corner_radius,
             presentation: NativeRepresentation::RealWindow,
             current_monitor: None,
+            recovery_rectangle: None,
+            attributes_ready: false,
+            observed_fullscreen: None,
         }
     }
 

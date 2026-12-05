@@ -302,7 +302,7 @@ impl<U: crate::UnitKind> PartitionTreeStrategy<U> {
             let Some(step) = steps.pop() else { break };
             match step {
                 Step::Visit(Child::Window(wid)) => {
-                    let matcher = hub.windows.get(wid).metadata.to_window_matcher();
+                    let matcher = hub.windows.get(wid).require_metadata().to_window_matcher();
                     built.push(TreeLayoutNode::Leaf(matcher));
                 }
                 Step::Visit(Child::Container(cid)) => {

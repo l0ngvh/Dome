@@ -48,6 +48,7 @@ impl<U: crate::UnitKind> Hub<U> {
     pub(super) fn focus_workspace_with_id(&mut self, workspace_id: WorkspaceId) {
         let current_ws = self.current_workspace();
         if workspace_id == current_ws {
+            self.unmanaged_selection = None;
             tracing::debug!(workspace = %workspace_id, operation = "focus_workspace", reason = "already_focused", "Core workspace focus unchanged");
             return;
         }
@@ -60,6 +61,7 @@ impl<U: crate::UnitKind> Hub<U> {
             workspace_id,
             SwitchProtection::Never,
         );
+        self.unmanaged_selection = None;
     }
 
     #[tracing::instrument(skip(self, now))]
@@ -103,6 +105,7 @@ impl<U: crate::UnitKind> Hub<U> {
                 }
             }
         }
+        self.unmanaged_selection = None;
         self.protect_focus_request(now);
         true
     }
@@ -114,6 +117,10 @@ impl<U: crate::UnitKind> Hub<U> {
         monitor: Option<&str>,
         now: Instant,
     ) {
+        if let Some(id) = self.unmanaged_selection {
+            tracing::debug!(window_handle = %self.window_handle(id), %id, membership = ?self.access.windows.get(id).membership, workspace = target, operation = "move_to_workspace", "Core workspace move skipped for unmanaged selection");
+            return;
+        }
         let current_ws = self.current_workspace();
         let target_ws = match monitor {
             None => Some(self.get_or_create_workspace_on(target, None)),
@@ -176,7 +183,7 @@ impl<U: crate::UnitKind> Hub<U> {
     ) {
         let mut free_slots = self.strategies.create_workspace(&mut self.access, ws_id);
         for (window_id, border_box) in windows {
-            let metadata = self.access.windows.get(window_id).metadata.as_ref();
+            let metadata = self.access.windows.get(window_id).require_metadata();
             let slot_position = free_slots.iter().position(|&id| {
                 metadata.matches_window_matcher(&self.access.slots.get(id).matcher)
             });

@@ -275,6 +275,7 @@ impl<U: crate::UnitKind> Hub<U> {
             return false;
         };
         tracing::debug!(prior_monitor_handle = %self.access.monitors.get(self.access.focused_monitor()).handle, monitor_handle = %self.access.monitors.get(target_id).handle, operation = "focus_monitor", "Core monitor focus requested");
+        self.unmanaged_selection = None;
         self.set_focused_monitor_context(target_id, SwitchProtection::Never);
         self.protect_focus_request(now);
         true
@@ -282,6 +283,10 @@ impl<U: crate::UnitKind> Hub<U> {
 
     #[tracing::instrument(skip(self, now))]
     pub(super) fn move_focused_to_monitor(&mut self, target: &MonitorSelector, now: Instant) {
+        if let Some(id) = self.unmanaged_selection {
+            tracing::debug!(window_handle = %self.window_handle(id), %id, membership = ?self.access.windows.get(id).membership, ?target, operation = "move_to_monitor", "Core monitor move skipped for unmanaged selection");
+            return;
+        }
         let Some(target_id) = self.find_monitor_by_target(target) else {
             tracing::debug!(
                 ?target,

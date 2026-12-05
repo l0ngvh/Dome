@@ -2,6 +2,11 @@ return {
   { process = "LockApp.exe" },
   { process = "SearchHost.exe" },
   { process = "StartMenuExperienceHost.exe" },
+  { title = "NVIDIA GeForce Overlay" },
+  { title = "NVIDIA GeForce Overlay DT" },
+  { title = "Program Manager" },
+  { title = "SysFader" },
+  { title = "AMD:CCC-AEMCapturingWindow" },
   { title = "MSCTFIME UI" },   -- IME hidden window
   { title = "OLEChannelWnd" }, -- OLE hidden window
   { class = "Shell_TrayWnd" },

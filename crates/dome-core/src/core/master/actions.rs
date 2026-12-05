@@ -130,8 +130,8 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
         };
         let pane = self.workspaces.get_mut(&ws_id).unwrap().pane_mut(kind);
         pane.display = match pane.display {
-            PaneDisplay::Tiled => PaneDisplay::Tabbed,
-            PaneDisplay::Tabbed => PaneDisplay::Tiled,
+            PaneDisplay::Tiling => PaneDisplay::Tabbed,
+            PaneDisplay::Tabbed => PaneDisplay::Tiling,
         };
         self.compute_placement(hub, ws_id);
     }

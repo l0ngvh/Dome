@@ -14,24 +14,30 @@ use crate::platform::macos::EventSender;
 use crate::platform::macos::accessibility::AccessibilityApplicationPool;
 use crate::platform::macos::appkit::NativeServices;
 pub(super) use compositor::Compositor;
-use events::WindowEvent;
+#[cfg(test)]
+pub(in crate::platform::macos) use compositor::tests as compositor_tests;
 pub(super) use events::WindowNotification;
 pub(in crate::platform::macos) use events::{NativeEvent, send_native_event};
-use listeners::EventListener;
+pub(super) use native_registry::read_border_windows;
+#[cfg(test)]
+pub(in crate::platform::macos) use native_registry::test_windows::acquire_test_window;
+pub(super) use native_registry::{OrderedWindowSample, SampledWindow};
 pub(super) use observations::{
-    AppObservation, MovementObservation, NativeFullscreenObservation, SystemObservation,
-    WindowMetadata, WindowObservation,
+    AppObservation, AttributeOutcome, MovementObservation, NativeFullscreenObservation,
+    SystemObservation, TrackObservation, WindowMetadata, WindowObservation,
 };
 pub(in crate::platform::macos) use observations::{
     NativeAppObservation, NativeFocusedWindow, NativeWindowObservation,
 };
+#[cfg(test)]
+pub(in crate::platform::macos) use window_operations::SimulatedWindowServer;
 
-pub(super) use native_registry::read_border_windows;
-pub(super) use native_registry::{OrderedWindowSample, SampledWindow};
+use events::WindowEvent;
+use listeners::EventListener;
+#[cfg(test)]
+use native_registry::test_windows::acquire_observed_window;
 
 mod compositor;
-#[cfg(test)]
-pub(in crate::platform::macos) use compositor::tests as compositor_tests;
 mod events;
 mod listeners;
 mod managed_windows;
@@ -41,12 +47,6 @@ mod observations;
 mod operations;
 mod reconcile;
 mod window_operations;
-#[cfg(test)]
-use native_registry::test_windows::acquire_observed_window;
-#[cfg(test)]
-pub(in crate::platform::macos) use native_registry::test_windows::acquire_test_window;
-#[cfg(test)]
-pub(in crate::platform::macos) use window_operations::SimulatedWindowServer;
 
 pub(in crate::platform::macos) struct NativeWindowServer {
     state: Rc<RefCell<NativeState>>,
@@ -55,6 +55,7 @@ pub(in crate::platform::macos) struct NativeWindowServer {
     sources: RefCell<Option<NativeSources>>,
     events: RefCell<Option<UnboundedReceiver<NativeEvent>>>,
     records: RefCell<HashMap<WindowHandle, native_window_record::NativeWindowRecord>>,
+    retained_focus: RefCell<Option<RetainedFocus>>,
 }
 
 impl NativeWindowServer {
@@ -144,6 +145,7 @@ impl NativeWindowServer {
             sources: RefCell::new(None),
             events: RefCell::new(Some(events)),
             records: RefCell::new(HashMap::new()),
+            retained_focus: RefCell::new(None),
         })
     }
 
@@ -167,6 +169,70 @@ impl NativeWindowServer {
 
     fn process_id(&self, window: WindowHandle) -> Option<i32> {
         self.records.borrow().get(&window).map(|r| r.process_id)
+    }
+
+    fn tracked_processes(&self) -> Vec<(WindowHandle, i32)> {
+        self.records
+            .borrow()
+            .iter()
+            .map(|(&id, record)| (id, record.process_id))
+            .collect()
+    }
+
+    fn retain_focus(
+        &self,
+        window: WindowHandle,
+        process_id: i32,
+        trace: dome_core::core_handle::FocusTrace,
+    ) {
+        self.retained_focus.replace(Some(RetainedFocus {
+            window,
+            process_id,
+            trace,
+        }));
+    }
+
+    fn clear_retained_focus(&self) {
+        self.retained_focus.take();
+    }
+
+    fn clear_retained_focus_for_window(&self, window: WindowHandle) {
+        if self
+            .retained_focus
+            .borrow()
+            .is_some_and(|focus| focus.window == window)
+        {
+            self.retained_focus.take();
+        }
+    }
+
+    fn clear_retained_focus_for_process(&self, process_id: i32) {
+        if self
+            .retained_focus
+            .borrow()
+            .is_some_and(|focus| focus.process_id == process_id)
+        {
+            self.retained_focus.take();
+        }
+    }
+
+    fn apply_retained_focus(&self, window: WindowHandle) {
+        let retained = self
+            .retained_focus
+            .borrow()
+            .filter(|focus| focus.window == window);
+        let Some(retained) = retained else {
+            return;
+        };
+        if self.process_id(window) != Some(retained.process_id) {
+            return;
+        }
+        self.retained_focus.take();
+        self.emit(WindowNotification::Focus {
+            id: window,
+            minimized: false,
+            trace: retained.trace,
+        });
     }
 
     fn set_frame(&self, window: WindowHandle, rectangle: PixelRect<Logical>) -> Result<()> {
@@ -266,6 +332,7 @@ impl NativeWindowServer {
     }
 
     fn forget_window(&self, window: WindowHandle) -> Result<()> {
+        self.clear_retained_focus_for_window(window);
         if let Some(record) = self.records.borrow_mut().remove(&window) {
             tracing::debug!(window_handle = %window, process_id = record.process_id, operation = "forget_window", "Native record forgotten");
         }
@@ -319,6 +386,11 @@ impl NativeWindowServer {
             trace.stage("focus_read_completion", result.map(|(id, _)| id));
             tracing::trace!(origin = trace.origin, started_at = ?trace.started_at, read_duration_ms = started_at.elapsed().as_secs_f64() * 1000.0, found = result.is_some(), "Focus read completed");
             if let Some((id, minimized)) = result {
+                let minimized = match minimized {
+                    AttributeOutcome::Value(value) => value,
+                    AttributeOutcome::ReportedAbsent => false,
+                    AttributeOutcome::MessagingFailure => return,
+                };
                 let trace = dome_core::core_handle::FocusTrace {
                     process_id: server.process_id(id).map(|pid| pid as u32),
                     ..trace
@@ -331,6 +403,13 @@ impl NativeWindowServer {
             }
         });
     }
+}
+
+#[derive(Clone, Copy)]
+struct RetainedFocus {
+    window: WindowHandle,
+    process_id: i32,
+    trace: dome_core::core_handle::FocusTrace,
 }
 
 enum ObservationInput {

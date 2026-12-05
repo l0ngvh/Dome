@@ -1,9 +1,9 @@
----@param mod1? Modifier
----@return Config
+---@param mod1? dome.Modifier
+---@return dome.Config
 return function(mod1)
 	mod1 = mod1 or Alt
 
-	---@type Config
+	---@type dome.Config
 	return {
 		-- Logical pixels.
 		---@type number
@@ -20,8 +20,6 @@ return function(mod1)
 		font_size = 14.0,
 		---@type string?
 		font_family = nil,
-		---@type WindowMatcher[]
-		ignore = {},
 		-- Extra variables for actions.execute commands.
 		---@type table<string, string>
 		env = {},
@@ -60,7 +58,7 @@ return function(mod1)
 			---@type number | string
 			column_width = "50%",
 		},
-		---@type Keymaps
+		---@type dome.Keymaps
 		keymaps = {
 			main = {
 				[mod1 + "0"] = function(a)

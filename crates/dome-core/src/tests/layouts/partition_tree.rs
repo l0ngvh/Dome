@@ -6372,7 +6372,7 @@ fn unminimize_fullscreen_window_covers_float_without_changing_its_mode() {
     let restored = dome.publish(dome.now());
     assert_eq!(
         restored.state.windows[&floating].display_mode,
-        crate::publication::DisplayMode::Float
+        Some(crate::publication::DisplayMode::Float)
     );
     assert_eq!(
         fullscreen_window(&restored.state.monitors[0].layout),
@@ -6945,11 +6945,11 @@ fn open_and_focus_two_tiled_windows_publishes_members_selection_and_layout() {
     assert!(layout_handles.contains(&w2));
 
     let pw1 = &update.state.windows[&w1];
-    assert_eq!(pw1.display_mode, DisplayMode::Tiling);
+    assert_eq!(pw1.display_mode, Some(DisplayMode::Tiling));
     assert!(!pw1.minimized);
 
     let pw2 = &update.state.windows[&w2];
-    assert_eq!(pw2.display_mode, DisplayMode::Tiling);
+    assert_eq!(pw2.display_mode, Some(DisplayMode::Tiling));
     assert!(!pw2.minimized);
 }
 
@@ -6973,7 +6973,7 @@ fn toggle_float_publishes_float_display_mode_and_layout() {
     let update = dome.publish(dome.now());
 
     let pw = &update.state.windows[&w1];
-    assert_eq!(pw.display_mode, DisplayMode::Float);
+    assert_eq!(pw.display_mode, Some(DisplayMode::Float));
 
     let (_, layout) = tiled_windows(&update.state.monitors[0].layout)
         .iter()
@@ -7022,7 +7022,10 @@ fn minimize_excludes_window_from_workspace_members_and_layout() {
     let layout = tiled_windows(&update.state.monitors[0].layout);
     assert_eq!(layout.len(), 1);
     assert_eq!(layout[0].0, w1);
-    assert_eq!(update.state.windows[&w1].display_mode, DisplayMode::Tiling);
+    assert_eq!(
+        update.state.windows[&w1].display_mode,
+        Some(DisplayMode::Tiling)
+    );
 }
 
 #[test]
@@ -7091,7 +7094,7 @@ fn open_float_matched_window_publishes_float_display_mode_and_layout() {
 
     assert_eq!(
         update.state.windows[&f].display_mode,
-        DisplayMode::Float,
+        Some(DisplayMode::Float),
         "matched window is float"
     );
     let layout_entry = tiled_windows(&update.state.monitors[0].layout)
@@ -7167,7 +7170,7 @@ fn publish_minimized_window_retains_prior_display_mode() {
     assert!(pt.minimized);
     assert_eq!(
         pt.display_mode,
-        DisplayMode::Tiling,
+        Some(DisplayMode::Tiling),
         "minimized tiling window retains Tiling mode"
     );
     assert_eq!(pt.workspace, None);
@@ -7176,7 +7179,7 @@ fn publish_minimized_window_retains_prior_display_mode() {
     assert!(pf.minimized);
     assert_eq!(
         pf.display_mode,
-        DisplayMode::Float,
+        Some(DisplayMode::Float),
         "minimized float window retains Float mode"
     );
     assert_eq!(pf.workspace, None);

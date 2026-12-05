@@ -16,9 +16,9 @@ use crate::config::{ActionTarget, Keystroke, LuaRuntime};
 use crate::core::Hub;
 use crate::core_handle::FocusTrace;
 use crate::{
-    Child, ContainerId, CoreHandle, DomeUpdate, KeymapEffects, LimitObservation, MonitorHandle,
-    PixelRect, PlatformOperations, PreferredLayouts, ReportedMonitor, UnitKind, WindowHandle,
-    WindowMetadata,
+    Child, ContainerId, CoreHandle, DomeUpdate, InitialWindowObservation, KeymapEffects,
+    LimitObservation, MonitorHandle, PixelRect, PlatformOperations, PreferredLayouts,
+    ReportedMonitor, UnitKind, WindowAttributes, WindowHandle, WindowSnapshot,
 };
 
 #[cfg(test)]
@@ -39,8 +39,9 @@ pub struct Dome<U: UnitKind> {
     /// An operation that [`Dome::run`] received while waiting for work.
     received: Option<Operation<U>>,
     subscribers: Vec<mpsc::UnboundedSender<DomeUpdate<U>>>,
-    /// Bindings, reloads, layout saves and applications, launches and
-    /// reserved-area evaluations that are waiting on an external effect.
+    /// Bindings, window hook runs, reloads, layout saves and applications,
+    /// launches and reserved-area evaluations that are waiting on an external
+    /// effect.
     tasks: FuturesUnordered<LocalBoxFuture<'static, ()>>,
     task_wake: Arc<TaskWake>,
     stopped: bool,
@@ -192,6 +193,7 @@ impl<U: UnitKind> Dome<U> {
                 if let Some(task) = handle_operation(&self.state, operation, now) {
                     self.tasks.push(task);
                 }
+                self.take_pending_hooks();
             }
             self.task_wake.woken.store(false, Ordering::Release);
             let waker = futures::task::waker_ref(&self.task_wake);
@@ -214,7 +216,15 @@ impl<U: UnitKind> Dome<U> {
         }
     }
 
-    /// Drop later operations, Core's own tasks and every subscription, so
+    /// Adds the window hook runs built by the last operation to Core's ordinary
+    /// task set. Only window observations build hook runs.
+    fn take_pending_hooks(&mut self) {
+        let pending = self.state.borrow_mut().take_pending_hooks();
+        self.tasks
+            .extend(pending.into_iter().map(|hook| hook.into_future()));
+    }
+
+    /// Drop later operations, Core's ordinary tasks and every subscription, so
     /// pending completions report that the application stopped.
     fn shut_down(&mut self) {
         self.stopped = true;
@@ -227,11 +237,18 @@ impl<U: UnitKind> Dome<U> {
 }
 
 pub(super) enum Operation<U: UnitKind> {
+    TrackWindow {
+        window: WindowHandle,
+        initial: InitialWindowObservation<U>,
+    },
+    CompleteWindowAttributes {
+        window: WindowHandle,
+        attributes: WindowAttributes,
+    },
     InsertWindow {
         window: WindowHandle,
-        metadata: Box<dyn WindowMetadata>,
+        snapshot: WindowSnapshot<U>,
         rectangle: PixelRect<U>,
-        borderless: bool,
     },
     WindowDestroyed(WindowHandle),
     WindowMinimized(WindowHandle),
@@ -254,6 +271,15 @@ pub(super) enum Operation<U: UnitKind> {
     SetWindowConstraint {
         window: WindowHandle,
         constraint: LimitObservation<U>,
+    },
+    SetWindowRole {
+        window: WindowHandle,
+        role: crate::AttributeValue<String>,
+        subrole: crate::AttributeValue<String>,
+    },
+    SetWindowFullscreenObservation {
+        window: WindowHandle,
+        value: bool,
     },
     ApplyMonitors {
         monitors: Vec<ReportedMonitor<U>>,
@@ -294,6 +320,10 @@ pub(super) enum Operation<U: UnitKind> {
 impl<U: UnitKind> Operation<U> {
     pub(super) fn diagnostics(&self) -> (&'static str, Option<WindowHandle>) {
         match self {
+            Operation::TrackWindow { window, .. } => ("TrackWindow", Some(*window)),
+            Operation::CompleteWindowAttributes { window, .. } => {
+                ("CompleteWindowAttributes", Some(*window))
+            }
             Operation::InsertWindow { window, .. } => ("InsertWindow", Some(*window)),
             Operation::WindowDestroyed(window) => ("WindowDestroyed", Some(*window)),
             Operation::WindowMinimized(window) => ("WindowMinimized", Some(*window)),
@@ -303,6 +333,10 @@ impl<U: UnitKind> Operation<U> {
             Operation::UnsetFullscreen(window) => ("UnsetFullscreen", Some(*window)),
             Operation::SetWindowTitle { window, .. } => ("SetWindowTitle", Some(*window)),
             Operation::SetWindowConstraint { window, .. } => ("SetWindowConstraint", Some(*window)),
+            Operation::SetWindowRole { window, .. } => ("SetWindowRole", Some(*window)),
+            Operation::SetWindowFullscreenObservation { window, .. } => {
+                ("SetWindowFullscreenObservation", Some(*window))
+            }
             Operation::ApplyMonitors { .. } => ("ApplyMonitors", None),
             Operation::WindowMoved { window, .. } => ("WindowMoved", Some(*window)),
             Operation::HandleAction(_) => ("HandleAction", None),
@@ -453,25 +487,26 @@ fn handle_operation<U: UnitKind>(
     let _span = tracing::info_span!("core_operation", source, ?window_handle, ?window_id).entered();
     match operation {
         Operation::Stop => unreachable!("process consumes Stop before dispatch"),
+        Operation::TrackWindow { window, initial } => {
+            dome.track_window(window, initial);
+        }
+        Operation::CompleteWindowAttributes { window, attributes } => {
+            dome.complete_window_attributes(window, attributes, now);
+        }
         Operation::InsertWindow {
             window,
-            metadata,
+            snapshot,
             rectangle,
-            borderless,
         } => {
-            tracing::trace!(window_handle = %window, ?rectangle, borderless, "Core admission observation");
+            tracing::trace!(window_handle = %window, ?rectangle, is_fullscreen = snapshot.is_fullscreen, "Core admission observation");
             if dome.contains_window(window) {
                 tracing::debug!(window_handle = %window, ?window_id, operation = "insert_window", reason = "already_managed", "Core admission ignored");
-            }
-            if !dome.contains_window(window)
-                && dome.insert_window(window, metadata, rectangle, now)
-                && borderless
-            {
-                dome.set_fullscreen(window, now);
+            } else {
+                dome.insert_window(window, snapshot, rectangle, now);
             }
         }
         Operation::WindowDestroyed(window) => {
-            dome.window_destroyed(window, now);
+            dome.retire_window(window, now);
         }
         Operation::WindowMinimized(window) => {
             dome.window_minimized(window, now);
@@ -506,11 +541,23 @@ fn handle_operation<U: UnitKind>(
             dome.unset_fullscreen(window, now);
         }
         Operation::SetWindowTitle { window, title } => {
-            dome.set_window_title(window, title);
+            dome.set_window_title(window, title, now);
         }
         Operation::SetWindowConstraint { window, constraint } => {
             tracing::trace!(window_handle = %window, ?constraint, "Core constraint observation");
-            dome.set_window_constraint(window, constraint);
+            dome.set_window_constraint(window, constraint, now);
+        }
+        Operation::SetWindowRole {
+            window,
+            role,
+            subrole,
+        } => {
+            tracing::trace!(window_handle = %window, ?role, ?subrole, "Core role observation");
+            dome.set_window_role(window, role, subrole, now);
+        }
+        Operation::SetWindowFullscreenObservation { window, value } => {
+            tracing::trace!(window_handle = %window, is_fullscreen = value, "Core fullscreen observation");
+            dome.set_window_fullscreen_observation(window, value);
         }
         Operation::ApplyMonitors { monitors, primary } => {
             tracing::trace!(?monitors, %primary, "Core monitor observations");
@@ -541,7 +588,7 @@ fn handle_operation<U: UnitKind>(
                 None => {}
             }
             if let Some(constraints) = constraints {
-                dome.set_window_constraint(window, constraints);
+                dome.set_window_constraint(window, constraints, now);
             }
         }
         Operation::HandleAction(action) => {

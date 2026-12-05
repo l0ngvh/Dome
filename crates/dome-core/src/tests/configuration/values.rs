@@ -80,9 +80,9 @@ fn load_unusable_value_falls_back_while_siblings_load() {
 }
 
 #[test]
-fn load_removed_float_and_fullscreen_keys_reads_rest_unchanged() {
+fn load_removed_window_list_keys_reads_rest_unchanged() {
     let with_lists = load_config(
-        "return { layout = 'master', float = { { app = 'Calculator' } }, fullscreen = { { app = 'Steam' } } }",
+        "return { layout = 'master', ignore = { { app = 'Finder' } }, float = { { app = 'Calculator' } }, fullscreen = { { app = 'Steam' } } }",
     );
     let without_lists = load_config("return { layout = 'master' }");
     assert_eq!(with_lists.config.tiling, without_lists.config.tiling);

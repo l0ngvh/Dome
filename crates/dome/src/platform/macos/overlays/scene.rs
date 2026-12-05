@@ -292,6 +292,97 @@ mod tests {
     }
 
     #[test]
+    fn displayed_fullscreen_workspace_has_no_window_borders() {
+        let (mut logical, _) = published_tabbed_state();
+        let mut windows = logical.windows.keys().copied();
+        let fullscreen = windows.next().unwrap();
+        let tile = windows.next().unwrap();
+        let workspace = logical.windows[&fullscreen].workspace.unwrap();
+        let rectangle = PixelRect::new(0, 20, 1200, 780);
+        let mut scene = OverlayScene::new();
+        for window in [fullscreen, tile] {
+            scene.update_native_appearance(NativeAppearanceUpdate::Registered {
+                window,
+                appearance: NativeAppearance {
+                    actual_frame: rectangle,
+                    corner_radius: FractionalLength::ZERO,
+                    native_focused: window == fullscreen,
+                    representation: NativeRepresentation::RealWindow,
+                },
+            });
+        }
+        let tiling = dome_core::WorkspaceEntry::Tiling {
+            rectangle,
+            visible_rectangle: rectangle,
+            is_highlighted: false,
+        };
+        logical
+            .monitors
+            .iter_mut()
+            .find(|monitor| monitor.active_workspace == workspace)
+            .unwrap()
+            .layout = dome_core::MonitorLayout::Fullscreen {
+            window: fullscreen,
+            rectangle,
+            limits: dome_core::SizeLimits::default(),
+        };
+        scene.replace_logical_state(logical.clone());
+        assert!(
+            overlay_placements(scene.logical().unwrap(), &scene)
+                .borders
+                .is_empty()
+        );
+
+        set_shown_windows(
+            &mut logical,
+            workspace,
+            vec![(fullscreen, tiling.clone()), (tile, tiling)],
+        );
+        scene.replace_logical_state(logical);
+        let bordered: Vec<_> = overlay_placements(scene.logical().unwrap(), &scene)
+            .borders
+            .iter()
+            .map(|border| border.id)
+            .collect();
+        assert_eq!(bordered, vec![fullscreen, tile]);
+    }
+
+    #[test]
+    fn empty_primary_work_area_keeps_cocoa_frames_based_on_primary_bounds() {
+        let (mut logical, _) = published_tabbed_state();
+        let primary = &mut logical.monitors[0];
+        primary.work_area = PixelRect::new(0, 0, 0, 0);
+        primary.bounds = PixelRect::new(0, 0, 1000, 900).to_dimension();
+        primary.bounds.height = FractionalLength::new(900.5);
+        primary.scale = Some(1.5);
+        let mut secondary = primary.clone();
+        secondary.handle = dome_core::MonitorHandle::new(20);
+        secondary.bounds = PixelRect::new(1000, 0, 1200, 800).to_dimension();
+        secondary.work_area = PixelRect::new(1000, 20, 1200, 780);
+        secondary.scale = Some(2.0);
+        let primary = primary.handle;
+        let secondary_handle = secondary.handle;
+        let secondary_bounds = secondary.bounds;
+        logical.monitors.push(secondary);
+        let mut scene = OverlayScene::new();
+        scene.replace_logical_state(logical);
+
+        let projected = overlay_placements(scene.logical().unwrap(), &scene);
+        assert_eq!(projected.border_displays[&primary].scale, 1.5);
+        assert_eq!(projected.border_displays[&secondary_handle].scale, 2.0);
+        assert_eq!(
+            projected.border_displays[&secondary_handle].bounds,
+            secondary_bounds
+        );
+        assert_eq!(
+            projected.tiling[&secondary_handle].cocoa_frame.origin.y,
+            100.5
+        );
+        assert!(projected.borders.is_empty());
+        assert!(projected.mirrors.is_empty());
+    }
+
+    #[test]
     fn unequal_display_heights_keep_cocoa_frames_fixed_when_secondary_is_focused() {
         use dome_core::test_harness::{TestEffects, TestOwner};
         use dome_core::{MonitorHandle, ReportedMonitor};
@@ -340,7 +431,15 @@ mod tests {
             let now = tokio::time::Instant::now();
             let handle = core.handle();
             core.step(now);
-            handle.insert_window(window, managed.metadata.clone(), rectangle, false);
+            handle.insert_window(
+                window,
+                dome_core::WindowSnapshot {
+                    metadata: managed.metadata.clone(),
+                    is_fullscreen: false,
+                    limits: dome_core::SnapshotSizeLimits::default(),
+                },
+                rectangle,
+            );
             let state = core.step(now).state;
             assert!(state.windows.contains_key(&window));
             core.stop(now);

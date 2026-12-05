@@ -5,9 +5,9 @@ use dome_core::{MonitorHandle, Physical, PixelRect, WindowHandle};
 use events::{NativeEvent, WindowEvent};
 use native_registry::NativeWindowRegistry;
 pub(super) use observations::{
-    MovementObservation, NativeWindowState, PlacementObservation, WindowMetadata,
-    WindowNotification, WindowObservation,
+    MovementObservation, PlacementObservation, WindowMetadata, WindowNotification,
 };
+use observations::{NativeWindowState, WindowObservation};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -141,15 +141,22 @@ impl Default for PlacementContext {
 
 pub(super) struct WindowRead {
     observation: WindowObservation,
+    elevated: bool,
     rectangle: PixelRect<Physical>,
     monitor: MonitorHandle,
     placement_context: PlacementContext,
 }
 
+#[derive(Debug)]
+pub(super) enum NativeWindowFailure {
+    InvalidWindowHandle,
+    Inconclusive(anyhow::Error),
+}
+
 #[async_trait::async_trait(?Send)]
 pub(in crate::platform::windows) trait WindowOperations {
     fn enumerate_windows(&self) -> Vec<WindowHandle>;
-    fn is_root(&self, window: WindowHandle) -> bool;
+    fn observe_gate(&self, window: WindowHandle) -> observations::GateObservation;
     async fn read_monitors(
         &self,
     ) -> anyhow::Result<
@@ -158,6 +165,7 @@ pub(in crate::platform::windows) trait WindowOperations {
             dome_core::MonitorHandle,
         )>,
     >;
+    fn is_window(&self, id: WindowHandle) -> bool;
     fn set_position(&self, id: WindowHandle, z: WindowOrder, rect: PixelRect<Physical>);
     fn place_window(
         &self,
@@ -166,27 +174,38 @@ pub(in crate::platform::windows) trait WindowOperations {
         rectangle: PixelRect<Physical>,
         landing_dpi: u32,
         context: PlacementContext,
-    ) -> anyhow::Result<()>;
-    fn activate(&self, id: WindowHandle) -> anyhow::Result<()>;
+    ) -> NativeWindowResult<()>;
+    fn activate(&self, id: WindowHandle) -> NativeWindowResult<()>;
     fn read_current_focus(&self) -> Option<(WindowHandle, Option<u32>)>;
     fn observe_movement(&self, id: WindowHandle, now: tokio::time::Instant) -> MovementObservation;
-    async fn read_window(&self, id: WindowHandle) -> anyhow::Result<WindowRead>;
-    async fn read_title(&self, id: WindowHandle) -> anyhow::Result<Option<String>>;
+    async fn read_window(&self, id: WindowHandle) -> NativeWindowResult<WindowRead>;
+    async fn read_title(&self, id: WindowHandle) -> NativeWindowResult<Option<String>>;
     async fn read_constraints(
         &self,
         id: WindowHandle,
-    ) -> anyhow::Result<dome_core::LimitObservation<Physical>>;
+    ) -> NativeWindowResult<dome_core::LimitObservation<Physical>>;
     async fn read_placement(
         &self,
         id: WindowHandle,
-    ) -> anyhow::Result<(PlacementObservation, dome_core::LimitObservation<Physical>)>;
-    fn set_z_order(&self, id: WindowHandle, z: WindowOrder);
-    fn is_topmost(&self, id: WindowHandle) -> Option<bool>;
-    fn move_offscreen(&self, id: WindowHandle);
-    fn show_cmd(&self, id: WindowHandle, command: ShowCmd) -> anyhow::Result<()>;
-    fn close(&self, id: WindowHandle) -> anyhow::Result<()>;
+    ) -> NativeWindowResult<(PlacementObservation, dome_core::LimitObservation<Physical>)>;
+    fn set_z_order(&self, id: WindowHandle, z: WindowOrder) -> NativeWindowResult<()>;
+    fn is_topmost(&self, id: WindowHandle) -> NativeWindowResult<bool>;
+    fn move_offscreen(&self, id: WindowHandle) -> NativeWindowResult<()>;
+    fn show_cmd(&self, id: WindowHandle, command: ShowCmd) -> NativeWindowResult<()>;
+    fn close(&self, id: WindowHandle) -> NativeWindowResult<()>;
     fn remove_tab(&self, id: WindowHandle);
 }
+
+impl std::fmt::Display for NativeWindowFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidWindowHandle => formatter.write_str("invalid window handle"),
+            Self::Inconclusive(error) => error.fmt(formatter),
+        }
+    }
+}
+
+type NativeWindowResult<T> = Result<T, NativeWindowFailure>;
 
 enum ObservationInput {
     AcceptedVisible(PixelRect<Physical>),
@@ -217,70 +236,135 @@ impl NativeWindowServer {
                 let Some(server) = owner.upgrade() else {
                     return;
                 };
-                let result = server.source.read_constraints(window_id).await;
-                if let Ok(constraints) = result
-                    && server.registry.borrow().eligible(window_id)
-                {
-                    server.emit(WindowNotification::ConstraintsChanged {
-                        window_id,
-                        constraints,
-                    });
+                match server.source.read_constraints(window_id).await {
+                    Ok(constraints) if server.registry.borrow().eligible(window_id) => {
+                        server.emit(WindowNotification::ConstraintsChanged {
+                            window_id,
+                            constraints,
+                        });
+                    }
+                    Err(failure) => {
+                        server.handle_native_failure(window_id, failure, "read_constraints")
+                    }
+                    _ => {}
                 }
             });
         }
     }
 
-    fn forget_window(&self, window: WindowHandle) {
-        self.registry.borrow_mut().forget(window);
+    fn retire_native(&self, window: WindowHandle) {
+        self.events.borrow_mut().retire(window);
+        if self.registry.borrow_mut().retire(window) {
+            self.emit(WindowNotification::WindowRemoved(window));
+        }
     }
 
-    async fn read_window(&self, window_id: WindowHandle) -> anyhow::Result<WindowRead> {
-        self.source.read_window(window_id).await.inspect_err(|error| {
-            if !self.registry.borrow().contains(window_id) {
-                tracing::debug!(window_handle = %window_id, %error, operation = "read_window", reason = "retired", "Obsolete window read failed");
-            } else {
-                tracing::warn!(window_handle = %window_id, %error, operation = "read_window", "Native window read failed");
+    fn retire_if_invalid(&self, window: WindowHandle) {
+        if self.source.is_window(window) {
+            tracing::trace!(window_handle = %window, operation = "retire_if_invalid", result = "retained", "Native identity remains valid after failed operation");
+            return;
+        }
+        self.retire_native(window);
+    }
+
+    fn handle_native_failure(
+        &self,
+        window: WindowHandle,
+        failure: NativeWindowFailure,
+        operation: &'static str,
+    ) {
+        match failure {
+            NativeWindowFailure::InvalidWindowHandle => self.retire_if_invalid(window),
+            NativeWindowFailure::Inconclusive(error) => {
+                if !self.registry.borrow().contains(window) {
+                    tracing::debug!(window_handle = %window, %error, operation, reason = "retired", "Obsolete native operation failed");
+                } else {
+                    tracing::warn!(window_handle = %window, %error, operation, "Native window operation failed inconclusively");
+                }
             }
-        })
+        }
+    }
+
+    async fn read_window(&self, window_id: WindowHandle) -> Option<WindowRead> {
+        match self.source.read_window(window_id).await {
+            Ok(read) => Some(read),
+            Err(failure) => {
+                self.handle_native_failure(window_id, failure, "read_window");
+                None
+            }
+        }
     }
 
     async fn read_placement(
         &self,
         window_id: WindowHandle,
-    ) -> anyhow::Result<(PlacementObservation, dome_core::LimitObservation<Physical>)> {
-        self.source.read_placement(window_id).await.inspect_err(|error| {
-            if !self.registry.borrow().contains(window_id) {
-                tracing::debug!(window_handle = %window_id, %error, operation = "read_placement", reason = "retired", "Obsolete placement read failed");
-            } else {
-                tracing::warn!(window_handle = %window_id, %error, operation = "read_placement", "Native placement read failed");
+    ) -> Option<(PlacementObservation, dome_core::LimitObservation<Physical>)> {
+        match self.source.read_placement(window_id).await {
+            Ok(read) => Some(read),
+            Err(failure) => {
+                self.handle_native_failure(window_id, failure, "read_placement");
+                None
             }
-        })
-    }
-
-    async fn read_title(&self, window_id: WindowHandle) -> anyhow::Result<Option<String>> {
-        self.source.read_title(window_id).await
-    }
-
-    fn discover(&self, native: WindowHandle) -> Option<WindowHandle> {
-        if self.registry.borrow().contains(native) {
-            return Some(native);
         }
-        let is_root = self.source.is_root(native);
-        tracing::trace!(window_handle = %native, operation = "discover", is_root, "Native discovery classification");
-        is_root.then(|| self.register(native))
+    }
+
+    async fn read_title(&self, window_id: WindowHandle) -> Option<Option<String>> {
+        match self.source.read_title(window_id).await {
+            Ok(title) => Some(title),
+            Err(failure) => {
+                self.handle_native_failure(window_id, failure, "read_title");
+                None
+            }
+        }
+    }
+
+    fn promote_if_eligible(&self, native: WindowHandle) -> bool {
+        if self.registry.borrow().is_reported(native) {
+            return true;
+        }
+        let observation = self.source.observe_gate(native);
+        if let Some(notification) = self
+            .registry
+            .borrow_mut()
+            .promote(observation, std::process::id())
+        {
+            self.emit(notification);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn forward_focus_after_promotion(&self, window: WindowHandle, origin: &'static str) {
+        let current_focus = self.source.read_current_focus();
+        if current_focus.is_some_and(|(focused, _)| focused == window) {
+            let trace = dome_core::core_handle::FocusTrace::new(
+                origin,
+                current_focus.and_then(|(_, process)| process),
+            );
+            if let Some(notification) = self.registry.borrow_mut().observe_focus(window, trace) {
+                self.emit(notification);
+            }
+        } else if let Some(notification) = self.registry.borrow_mut().take_applicable_focus(window)
+        {
+            self.emit(notification);
+        }
     }
 
     fn observe_enumerated_windows(&self, now: tokio::time::Instant) {
         for window in self.source.enumerate_windows() {
             let window = self.register(window);
-            self.observe(WindowEvent::WindowCreated(window), now);
+            if self.promote_if_eligible(window) {
+                self.forward_focus_after_promotion(window, "startup_foreground_read");
+                self.observe(WindowEvent::WindowCreated(window), now);
+            }
         }
     }
 
     fn observe_placement(self: &Rc<Self>, window_id: WindowHandle, now: tokio::time::Instant) {
         let server = self.clone();
         tokio::task::spawn_local(async move {
-            let result = server.read_placement(window_id).await.ok();
+            let result = server.read_placement(window_id).await;
             if let Some(notification) = server
                 .registry
                 .borrow()
@@ -307,6 +391,129 @@ mod placement_observation_tests {
     use super::tests::model::SimulatedWindowServer;
     use super::*;
     use tokio::time::Instant;
+
+    enum FailingControl {
+        TopmostRead,
+        ZOrder,
+        Offscreen,
+        Placement,
+    }
+
+    fn run_failing_control(
+        operations: &dyn WindowOperations,
+        window: WindowHandle,
+        control: FailingControl,
+    ) -> NativeWindowResult<()> {
+        match control {
+            FailingControl::TopmostRead => operations.is_topmost(window).map(|_| ()),
+            FailingControl::ZOrder => operations.set_z_order(window, WindowOrder::NotTopmost),
+            FailingControl::Offscreen => operations.move_offscreen(window),
+            FailingControl::Placement => operations.place_window(
+                window,
+                WindowOrder::Unchanged,
+                PixelRect::new(20, 30, 320, 210),
+                96,
+                PlacementContext::default(),
+            ),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalid_control_failures_retire_inventory_once() {
+        for control in [
+            FailingControl::TopmostRead,
+            FailingControl::ZOrder,
+            FailingControl::Offscreen,
+            FailingControl::Placement,
+        ] {
+            let source = Rc::new(SimulatedWindowServer::new());
+            let window = source.spawn(PixelRect::new(10, 20, 300, 200));
+            let (server, operations, mut receiver) = super::tests::simulated_server(source);
+            server.register(window);
+            assert!(server.promote_if_eligible(window));
+            receiver.try_recv().unwrap();
+            operations.close(window).unwrap();
+
+            let failure = run_failing_control(operations.as_ref(), window, control).unwrap_err();
+            server.handle_native_failure(window, failure, "test_control");
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                WindowNotification::WindowRemoved(removed) if removed == window
+            ));
+            assert!(!server.contains_window(window));
+
+            let failure = operations.is_topmost(window).unwrap_err();
+            server.handle_native_failure(window, failure, "test_control_repeat");
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inconclusive_control_failures_retain_inventory() {
+        for control in [
+            FailingControl::TopmostRead,
+            FailingControl::ZOrder,
+            FailingControl::Offscreen,
+            FailingControl::Placement,
+        ] {
+            let source = Rc::new(SimulatedWindowServer::new());
+            let window = source.spawn(PixelRect::new(10, 20, 300, 200));
+            let (server, operations, mut receiver) = super::tests::simulated_server(source.clone());
+            server.register(window);
+            assert!(server.promote_if_eligible(window));
+            receiver.try_recv().unwrap();
+            source.set_readable(window, false);
+
+            let failure = run_failing_control(operations.as_ref(), window, control).unwrap_err();
+            assert!(matches!(failure, NativeWindowFailure::Inconclusive(_)));
+            server.handle_native_failure(window, failure, "test_control");
+            assert!(server.contains_window(window));
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_read_of_invalid_native_identity_retires_inventory_once() {
+        let source = Rc::new(SimulatedWindowServer::new());
+        let window = source.spawn(PixelRect::new(10, 20, 300, 200));
+        let (server, operations, mut receiver) = super::tests::simulated_server(source);
+        server.register(window);
+        assert!(server.promote_if_eligible(window));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WindowNotification::Tracked { window_id, .. } if window_id == window
+        ));
+
+        operations.close(window).unwrap();
+        assert!(server.read_placement(window).await.is_none());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WindowNotification::WindowRemoved(removed) if removed == window
+        ));
+        assert!(!server.contains_window(window));
+
+        assert!(server.read_placement(window).await.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inconclusive_native_failure_retains_inventory() {
+        let source = Rc::new(SimulatedWindowServer::new());
+        let window = source.spawn(PixelRect::new(10, 20, 300, 200));
+        let (server, _, mut receiver) = super::tests::simulated_server(source);
+        server.register(window);
+        assert!(server.promote_if_eligible(window));
+        receiver.try_recv().unwrap();
+
+        server.handle_native_failure(
+            window,
+            NativeWindowFailure::Inconclusive(anyhow::anyhow!("access denied")),
+            "test_read",
+        );
+
+        assert!(server.contains_window(window));
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn placement_observation_delivers_success_and_failure_asynchronously() {

@@ -22,6 +22,19 @@ impl std::fmt::Display for Direction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttributeValue<T> {
+    Value(T),
+    Absent,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialWindowMetadata {
+    pub title: Option<String>,
+    pub macos_role: Option<AttributeValue<String>>,
+    pub macos_subrole: Option<AttributeValue<String>>,
+}
+
 pub trait WindowMetadata: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static {
     fn app_name(&self) -> Option<String>;
     fn title(&self) -> Option<&str>;
@@ -39,6 +52,18 @@ pub trait WindowMetadata: std::fmt::Display + std::fmt::Debug + Send + Sync + 's
 
     fn executable_path(&self) -> Option<String> {
         None
+    }
+
+    fn hook_fields(&self) -> WindowHookFields;
+
+    /// Stores a conclusive macOS role and subrole pair, returning whether it changed.
+    /// Non-macOS metadata does not keep this platform-specific state.
+    fn set_macos_role(
+        &mut self,
+        _role: AttributeValue<String>,
+        _subrole: AttributeValue<String>,
+    ) -> bool {
+        false
     }
 }
 
@@ -119,6 +144,53 @@ impl NodeId for WorkspaceId {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WindowHookFields {
+    pub title: Option<String>,
+    pub application: Option<String>,
+    pub platform: Option<WindowHookPlatformFields>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WindowHookPlatformFields {
+    Macos {
+        bundle_id: Option<String>,
+        role: AttributeValue<String>,
+        subrole: AttributeValue<String>,
+        position_settable: Option<bool>,
+        size_settable: Option<bool>,
+        main_settable: Option<bool>,
+    },
+    Windows {
+        process: String,
+        process_path: Option<String>,
+        class: Option<String>,
+        aumid: Option<String>,
+        style: u32,
+        ex_style: u32,
+        is_owned: bool,
+    },
+}
+
+pub struct InitialWindowObservation<U> {
+    pub first_sight_border_box: Option<PixelRect<U>>,
+    pub metadata: PartialWindowMetadata,
+}
+
+pub struct WindowAttributes {
+    pub metadata: Box<dyn WindowMetadata>,
+    pub is_fullscreen: bool,
+    pub is_root: Option<bool>,
+    pub elevated: Option<bool>,
+    pub native_fullscreen: Option<bool>,
+}
+
+pub struct WindowSnapshot<U> {
+    pub metadata: Box<dyn WindowMetadata>,
+    pub is_fullscreen: bool,
+    pub limits: SizeLimits<U>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct WindowId(usize);
 
@@ -152,6 +224,21 @@ impl NodeId for MonitorId {
 impl std::fmt::Display for MonitorId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "MonitorId({})", self.0)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum WindowMetadataState {
+    Pending(PartialWindowMetadata),
+    Detected(Box<dyn WindowMetadata>),
+}
+
+impl Clone for WindowMetadataState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pending(metadata) => Self::Pending(metadata.clone()),
+            Self::Detected(metadata) => Self::Detected(metadata.clone_box()),
+        }
     }
 }
 
@@ -232,14 +319,23 @@ impl<U> std::fmt::Display for DisplayMode<U> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum LayoutMembership<U> {
+    Unmanaged,
+    Attached { workspace: WorkspaceId },
+    Minimized { resume: Option<DisplayMode<U>> },
+}
+
 #[derive(Debug)]
 pub(super) struct Window<U> {
     pub(super) handle: crate::WindowHandle,
-    workspace: Option<WorkspaceId>,
-    is_minimized: bool,
+    pub(super) membership: LayoutMembership<U>,
     pub(super) urgent: bool,
-    pub(super) metadata: Box<dyn WindowMetadata>,
+    pub(super) metadata: WindowMetadataState,
     pub(super) limits: SizeLimits<U>,
+    pub(super) is_fullscreen: bool,
+    /// Border-box rectangle observed at first sight, before any Dome placement.
+    pub(super) first_sight_border_box: Option<PixelRect<U>>,
 }
 
 impl<U: Clone> Node for Window<U> {
@@ -250,23 +346,37 @@ impl<U: Clone> Clone for Window<U> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle,
-            metadata: self.metadata.clone_box(),
-            workspace: self.workspace,
-            is_minimized: self.is_minimized,
+            metadata: self.metadata.clone(),
+            membership: self.membership.clone(),
             urgent: self.urgent,
             limits: self.limits,
+            is_fullscreen: self.is_fullscreen,
+            first_sight_border_box: self.first_sight_border_box,
         }
     }
 }
 
 impl<U: Copy> Window<U> {
-    /// None if the window is minimized (is_minimized <=> workspace().is_none()).
+    pub(super) fn is_managed(&self) -> bool {
+        matches!(
+            self.membership,
+            LayoutMembership::Attached { .. } | LayoutMembership::Minimized { resume: Some(_) }
+        )
+    }
+
+    pub(super) fn is_detected(&self) -> bool {
+        matches!(self.metadata, WindowMetadataState::Detected(_))
+    }
+
     pub(super) fn workspace(&self) -> Option<WorkspaceId> {
-        self.workspace
+        match self.membership {
+            LayoutMembership::Attached { workspace } => Some(workspace),
+            LayoutMembership::Unmanaged | LayoutMembership::Minimized { .. } => None,
+        }
     }
 
     pub(super) fn is_minimized(&self) -> bool {
-        self.is_minimized
+        matches!(self.membership, LayoutMembership::Minimized { .. })
     }
 
     pub(super) fn limits(&self) -> SizeLimits<U> {
@@ -274,32 +384,56 @@ impl<U: Copy> Window<U> {
     }
 
     pub(super) fn title(&self) -> &str {
-        self.metadata.title().unwrap_or("")
+        match &self.metadata {
+            WindowMetadataState::Pending(metadata) => metadata.title.as_deref().unwrap_or(""),
+            WindowMetadataState::Detected(metadata) => metadata.title().unwrap_or(""),
+        }
     }
 
-    pub(super) fn set_minimized(&mut self, v: bool) {
-        self.is_minimized = v;
+    pub(super) fn metadata(&self) -> Option<&dyn WindowMetadata> {
+        match &self.metadata {
+            WindowMetadataState::Pending(_) => None,
+            WindowMetadataState::Detected(metadata) => Some(metadata.as_ref()),
+        }
+    }
+
+    pub(super) fn metadata_mut(&mut self) -> Option<&mut Box<dyn WindowMetadata>> {
+        match &mut self.metadata {
+            WindowMetadataState::Pending(_) => None,
+            WindowMetadataState::Detected(metadata) => Some(metadata),
+        }
+    }
+
+    pub(super) fn require_metadata(&self) -> &dyn WindowMetadata {
+        self.metadata().expect("detected window has metadata")
     }
 
     pub(super) fn set_workspace(&mut self, ws: Option<WorkspaceId>) {
-        if self.workspace != ws {
-            tracing::debug!(window_handle = %self.handle, prior_workspace = ?self.workspace, workspace = ?ws, operation = "set_workspace", "Core window workspace membership changed");
+        let prior = self.workspace();
+        self.membership = ws.map_or(LayoutMembership::Unmanaged, |workspace| {
+            LayoutMembership::Attached { workspace }
+        });
+        if prior != ws {
+            tracing::debug!(window_handle = %self.handle, prior_workspace = ?prior, workspace = ?ws, operation = "set_workspace", "Core window workspace membership changed");
         }
-        self.workspace = ws;
     }
 
     pub(super) fn new(
         handle: crate::WindowHandle,
-        workspace: WorkspaceId,
-        metadata: Box<dyn WindowMetadata>,
+        membership: LayoutMembership<U>,
+        metadata: WindowMetadataState,
+        is_fullscreen: bool,
+        limits: SizeLimits<U>,
+        first_sight_border_box: Option<PixelRect<U>>,
     ) -> Self {
         Self {
             handle,
-            workspace: Some(workspace),
-            is_minimized: false,
+            membership,
             urgent: false,
             metadata,
-            limits: SizeLimits::default(),
+            limits,
+            is_fullscreen,
+            first_sight_border_box,
         }
     }
 }

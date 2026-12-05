@@ -23,10 +23,6 @@ config.keymaps.main[Meta + Return] = function(actions)
   actions.execute(terminal)
 end
 
--- Ignore windows that match a rule.
--- All keys must match, and the first matching rule wins. Wrap a value in /.../ for a regex match.
-config.ignore = { { app = "Finder", title = "Trash" }, { app = "/IINA|VLC/" } }
-
 return config
 ```
 
@@ -218,8 +214,8 @@ Await the task to read its output:
 Helpers can declare the task's result type without awaiting it:
 
 ```lua
----@param actions Actions
----@return Task<CommandOutput>
+---@param actions dome.Actions
+---@return dome.Task<dome.CommandOutput>
 local function echo_ready(actions)
   return actions.execute("echo ready")
 end

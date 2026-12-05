@@ -220,9 +220,18 @@ impl CoreCompositor {
         let inputs = render_inputs(&self.scene).unwrap();
         assert!(self.scene.logical().unwrap().windows.contains_key(&id));
         assert!(inputs.reported_frames.contains_key(&id));
-        assert!(inputs.overlays.retained_borders().contains(&id));
-        assert!(inputs.overlays.border_ids().contains(&id));
+        assert!(matches!(
+            displayed_entry(&self.scene, id),
+            Some(WorkspaceEntry::Tiling { visible_rectangle, .. }) if !visible_rectangle.is_empty()
+        ));
         assert_ne!(self.windows.frame(id), INITIAL);
+        id
+    }
+
+    async fn admit_observation_from_rect(&mut self, rect: PixelRect<Physical>) -> WindowHandle {
+        let id = self.windows.spawn(rect);
+        let (window, rect, monitor) = self.windows.read_window_facts(id).unwrap();
+        self.admit_observation(window, rect, monitor).await;
         id
     }
 
@@ -328,10 +337,25 @@ fn assert_retired(scene: &OverlayScene<Physical>, retired: WindowHandle) {
     assert!(!scene.logical().unwrap().windows.contains_key(&retired));
     assert!(scene.native_appearance(&retired).is_none());
     assert!(!inputs.reported_frames.contains_key(&retired));
-    assert!(!inputs.overlays.retained_borders().contains(&retired));
-    assert!(!inputs.overlays.border_ids().contains(&retired));
+    assert!(displayed_entry(scene, retired).is_none());
+    assert!(fullscreen_placement(scene.logical().unwrap(), retired).is_none());
     assert!(!inputs.taskbar.contains_key(&retired));
     assert!(!matches!(inputs.sink_order, SinkOrder::Below(id) if id == retired));
+}
+
+/// The window's entry in the tiled layout that a monitor currently shows. A window that covers
+/// a monitor in fullscreen has no entry, so `fullscreen_placement` reports it instead.
+fn displayed_entry(
+    scene: &OverlayScene<Physical>,
+    id: WindowHandle,
+) -> Option<&WorkspaceEntry<Physical>> {
+    scene
+        .logical()
+        .unwrap()
+        .monitors
+        .iter()
+        .flat_map(|monitor| tiled_windows(&monitor.layout))
+        .find_map(|(handle, entry)| (*handle == id).then_some(entry))
 }
 
 async fn minimize_through_native_observation(owner: &mut CoreCompositor, id: WindowHandle) {
@@ -359,6 +383,7 @@ fn observed_window(
     let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
     WindowNotification::WindowObserved {
         window,
+        elevated: false,
         rect,
         monitor,
         dragged_at,
@@ -417,8 +442,8 @@ fn assert_minimized(scene: &OverlayScene<Physical>, id: WindowHandle) {
     assert!(scene.native_appearance(&id).is_some());
     let inputs = render_inputs(scene).unwrap();
     assert!(!inputs.reported_frames.contains_key(&id));
-    assert!(inputs.overlays.border_ids().is_empty());
-    assert!(inputs.overlays.retained_borders().contains(&id));
+    assert!(displayed_entry(scene, id).is_none());
+    assert!(fullscreen_placement(scene.logical().unwrap(), id).is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -607,29 +632,68 @@ async fn ordinary_minimize_then_restore_joins_the_active_workspace() {
 async fn admission_rejects_ineligible_windows_and_accepts_application_styles() {
     controlled(async {
         let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
-        for condition in 0..14 {
+        for condition in 0..6 {
             let id = owner.windows.spawn(INITIAL);
             let (mut window, mut rect, monitor) = owner.windows.read_window_facts(id).unwrap();
             match condition {
                 0 => window.state.visible = false,
                 1 => window.state.minimized = true,
                 2 => window.state.cloaked = true,
-                3 => window.state.is_root = false,
-                4 => window.state.style = WS_CHILD.0,
-                5 => window.state.extended_style = WS_EX_TOOLWINDOW.0,
-                6 => window.state.extended_style = WS_EX_NOACTIVATE.0,
-                7 => window.state.extended_style = WS_EX_TRANSPARENT.0,
-                8 => window.state.extended_style = WS_EX_DLGMODALFRAME.0,
-                9 => rect = PixelRect::new(90, 70, 0, 240),
-                10 => rect = PixelRect::new(90, 70, 300, 0),
-                11 => window.state.style = WS_POPUP.0,
-                12 => window.metadata.title = Some("OleMainThreadWndName".to_owned()),
-                13 => window.metadata.title = Some("Program Manager".to_owned()),
+                3 => window.state.style = WS_CHILD.0,
+                4 => rect = PixelRect::new(90, 70, 0, 240),
+                5 => rect = PixelRect::new(90, 70, 300, 0),
                 _ => unreachable!(),
             }
             owner.admit_observation(window, rect, monitor).await;
             assert!(!owner.scene.logical().unwrap().windows.contains_key(&id));
+            assert!(
+                !owner.compositor.records.contains_key(&id),
+                "gate condition {condition} must not create a compositor record"
+            );
             assert_eq!(owner.windows.frame(id), INITIAL);
+        }
+
+        let adopted = owner.windows.spawn(INITIAL);
+        let (mut window, rect, monitor) = owner.windows.read_window_facts(adopted).unwrap();
+        window.state.is_root = false;
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(
+            !owner
+                .scene
+                .logical()
+                .unwrap()
+                .windows
+                .contains_key(&adopted)
+        );
+        assert!(
+            owner.compositor.records.contains_key(&adopted),
+            "an adopted non-child window must be tracked before the default unmanages it"
+        );
+        assert_eq!(owner.windows.frame(adopted), INITIAL);
+
+        for condition in 0..5 {
+            let id = owner.windows.spawn(INITIAL);
+            let (mut window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+            match condition {
+                0 => window.state.extended_style = WS_EX_TOOLWINDOW.0,
+                1 => window.state.extended_style = WS_EX_NOACTIVATE.0,
+                2 => window.state.extended_style = WS_EX_TRANSPARENT.0,
+                3 => window.state.extended_style = WS_EX_DLGMODALFRAME.0,
+                4 => window.state.style = WS_POPUP.0,
+                _ => unreachable!(),
+            }
+            // The hook reads styles from metadata, which a native read copies from the state.
+            window.metadata.style = window.state.style;
+            window.metadata.ex_style = window.state.extended_style;
+            owner.admit_observation(window, rect, monitor).await;
+            assert!(
+                !owner.scene.logical().unwrap().windows.contains_key(&id),
+                "preference condition {condition}: expected unmanaged"
+            );
+            assert!(
+                owner.compositor.records.contains_key(&id),
+                "preference condition {condition}: default-unmanaged window must remain tracked"
+            );
         }
 
         for style in [0, WS_POPUP.0 | WS_THICKFRAME.0] {
@@ -647,7 +711,10 @@ async fn admission_rejects_ineligible_windows_and_accepts_application_styles() {
         window.state.style = WS_POPUP.0;
         owner.admit_observation(window, rect, monitor).await;
         let inputs = render_inputs(&owner.scene).unwrap();
-        assert!(!inputs.overlays.border_ids().contains(&popup));
+        assert!(!matches!(
+            displayed_entry(&owner.scene, popup),
+            Some(WorkspaceEntry::Tiling { .. } | WorkspaceEntry::Float { .. })
+        ));
         assert_eq!(inputs.taskbar.get(&popup), Some(&true));
         assert_eq!(owner.windows.frame(popup), AREA);
     })
@@ -655,7 +722,238 @@ async fn admission_rejects_ineligible_windows_and_accepts_application_styles() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn metadata_ignore_requires_an_exact_match() {
+async fn reversible_gate_failures_start_one_detection_without_native_activation() {
+    controlled(async {
+        for route in ["show", "restore", "uncloak", "resize"] {
+            let mut owner = CoreCompositor::with_configuration(
+                vec![display(1, "primary", AREA)],
+                "local runs = 0; return { border_size = 0, on_window_detected = function(window) runs = runs + 1; if runs == 1 then window:tile() else window:float() end end }",
+                "return {}",
+            )
+            .await;
+            let id = owner.windows.spawn(INITIAL);
+            match route {
+                "show" => owner.windows.set_visible(id, false),
+                "restore" => owner.windows.set_minimized(id, true),
+                "uncloak" => owner.windows.set_cloaked(id, true),
+                "resize" => owner
+                    .windows
+                    .external_move(id, PixelRect::new(90, 70, 0, 0)),
+                _ => unreachable!(),
+            }
+            owner
+                .consume_native_event(NativeEvent::WindowCreated(id))
+                .await;
+            owner.deliver_native_notifications().await;
+            owner.receive_publication(|_| {}).await;
+            assert!(!owner.compositor.records.contains_key(&id));
+
+            match route {
+                "show" => {
+                    owner.windows.set_visible(id, true);
+                    owner
+                        .consume_native_event(NativeEvent::WindowShown(id))
+                        .await;
+                }
+                "restore" => {
+                    owner.windows.set_minimized(id, false);
+                    owner
+                        .consume_native_event(NativeEvent::WindowRestored { hwnd_id: id })
+                        .await;
+                }
+                "uncloak" => {
+                    owner.windows.set_cloaked(id, false);
+                    owner
+                        .consume_native_event(NativeEvent::WindowUncloaked(id))
+                        .await;
+                }
+                "resize" => {
+                    owner.windows.external_move(id, INITIAL);
+                    owner
+                        .consume_native_event(NativeEvent::LocationChanged {
+                            hwnd_id: id,
+                            observed_at: owner.now,
+                        })
+                        .await;
+                    owner.advance(Duration::from_millis(101));
+                    owner.consume_elapsed_native_events().await;
+                }
+                _ => unreachable!(),
+            }
+            owner.deliver_native_notifications().await;
+            owner.receive_publication(|_| {}).await;
+
+            assert!(matches!(
+                displayed_entry(&owner.scene, id),
+                Some(WorkspaceEntry::Tiling { .. })
+            ));
+            assert!(
+                !owner
+                    .windows
+                    .take_submissions()
+                    .iter()
+                    .any(|(_, operation)| *operation == "activate"),
+                "{route} promotion must not request native activation"
+            );
+            owner.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_full_read_retains_focus_until_drag_end_starts_detection() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.windows.spawn(INITIAL);
+        let held = owner.windows.hold_window_read(id);
+
+        owner.windows.activate(id).unwrap();
+        owner.windows.take_submissions();
+        owner
+            .consume_native_event(NativeEvent::WindowFocused(
+                id,
+                dome_core::core_handle::FocusTrace::new("pending", Some(1234)),
+            ))
+            .await;
+        owner
+            .native_tasks
+            .run_until(async { held.arrived.await.unwrap() })
+            .await;
+        while let Ok(notification) = owner.compositor.notifications.try_recv() {
+            let compositor = &mut owner.compositor;
+            let now = owner.now;
+            owner
+                .native_tasks
+                .run_until(async { compositor.notification(notification, now) })
+                .await;
+        }
+        owner.receive_publication(|_| {}).await;
+        assert_eq!(owner.scene.logical().unwrap().selected_window, Some(id));
+        assert!(displayed_entry(&owner.scene, id).is_none());
+        assert!(fullscreen_placement(owner.scene.logical().unwrap(), id).is_none());
+
+        assert!(
+            held.reply
+                .send(Err(anyhow::anyhow!("access denied")))
+                .is_ok()
+        );
+        owner.drain_native_tasks().await;
+        owner.deliver_native_notifications().await;
+        owner.receive_publication(|_| {}).await;
+        assert_eq!(owner.scene.logical().unwrap().selected_window, Some(id));
+        assert!(displayed_entry(&owner.scene, id).is_none());
+
+        owner
+            .consume_native_event(NativeEvent::MoveSizeStart(id))
+            .await;
+        owner
+            .consume_native_event(NativeEvent::MoveSizeEnd {
+                hwnd_id: id,
+                observed_at: owner.now,
+            })
+            .await;
+        owner.deliver_native_notifications().await;
+        owner.receive_publication(|_| {}).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+        assert_eq!(owner.scene.logical().unwrap().selected_window, Some(id));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adopted_elevated_and_owned_windows_are_default_unmanaged_and_hook_overridable() {
+    controlled(async {
+        for kind in ["adopted", "elevated", "owned"] {
+            let mut owner = CoreCompositor::with_configuration(
+                vec![display(1, "primary", AREA)],
+                "return { border_size = 0, on_window_detected = function(window) if window.process == 'adopted.exe' or window.class == 'ElevatedWindow' or window.is_owned then window:tile() end end }",
+                "return {}",
+            )
+            .await;
+            let id = owner.windows.spawn(INITIAL);
+            let (mut observation, _, _) = owner.windows.read_window_facts(id).unwrap();
+            match kind {
+                "adopted" => {
+                    observation.state.is_root = false;
+                    observation.metadata.process = "adopted.exe".to_owned();
+                }
+                "elevated" => {
+                    owner.windows.set_elevated(id, true);
+                    observation.metadata.class = Some("ElevatedWindow".to_owned());
+                }
+                "owned" => observation.metadata.is_owned = true,
+                _ => unreachable!(),
+            }
+            owner.windows.set_observation(observation);
+            owner
+                .consume_native_event(NativeEvent::WindowCreated(id))
+                .await;
+            owner.deliver_native_notifications().await;
+            owner.receive_publication(|_| {}).await;
+            assert!(matches!(
+                displayed_entry(&owner.scene, id),
+                Some(WorkspaceEntry::Tiling { .. })
+            ));
+            owner.shutdown().await;
+
+            let mut default_owner =
+                CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+            let id = default_owner.windows.spawn(INITIAL);
+            let (mut observation, _, _) = default_owner.windows.read_window_facts(id).unwrap();
+            match kind {
+                "adopted" => observation.state.is_root = false,
+                "elevated" => default_owner.windows.set_elevated(id, true),
+                "owned" => observation.metadata.is_owned = true,
+                _ => unreachable!(),
+            }
+            default_owner.windows.set_observation(observation);
+            default_owner
+                .consume_native_event(NativeEvent::WindowCreated(id))
+                .await;
+            default_owner.deliver_native_notifications().await;
+            default_owner.receive_publication(|_| {}).await;
+            assert!(default_owner.compositor.records.contains_key(&id));
+            assert!(!default_owner.scene.logical().unwrap().windows.contains_key(&id));
+            default_owner.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn foreground_event_discovers_and_selects_the_adopted_handle_itself() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.windows.spawn(INITIAL);
+        let (mut observation, _, _) = owner.windows.read_window_facts(id).unwrap();
+        observation.state.is_root = false;
+        owner.windows.set_observation(observation);
+
+        owner
+            .consume_native_event(NativeEvent::WindowFocused(
+                id,
+                dome_core::core_handle::FocusTrace::new("adopted", Some(1234)),
+            ))
+            .await;
+        owner.deliver_native_notifications().await;
+        owner.receive_publication(|_| {}).await;
+
+        let logical = owner.scene.logical().unwrap();
+        assert_eq!(logical.selected_window, Some(id));
+        assert!(!logical.windows.contains_key(&id));
+        assert!(owner.compositor.records.contains_key(&id));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn config_ignore_list_no_longer_rejects_matching_windows_metadata() {
     controlled(async {
         let mut owner = CoreCompositor::with_configuration(
             vec![display(1, "primary", AREA)],
@@ -663,37 +961,24 @@ async fn metadata_ignore_requires_an_exact_match() {
             "return {}",
         )
         .await;
-        let mut ignored = None;
-        for difference in 0..6 {
-            let id = owner.windows.spawn(INITIAL);
-            let (mut window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
-            window.metadata = WindowMetadata {
-                title: Some("document".to_owned()),
-                process: "editor.exe".to_owned(),
-                process_path: None,
-                class: Some("EditorWindow".to_owned()),
-                aumid: Some("Example.Editor!Main".to_owned()),
-                app_name: Some("Editor".to_owned()),
-            };
-            match difference {
-                0 => {},
-                1 => window.metadata.process = "other.exe".to_owned(),
-                2 => window.metadata.class = None,
-                3 => window.metadata.aumid = Some("Example.Editor!Other".to_owned()),
-                4 => window.metadata.app_name = None,
-                5 => window.metadata.title = Some("another document".to_owned()),
-                _ => unreachable!(),
-            }
-            owner.admit_observation(window, rect, monitor).await;
-            if difference == 0 {
-                ignored = Some(id);
-                assert!(!owner.scene.logical().unwrap().windows.contains_key(&id));
-            } else {
-                assert!(owner.scene.logical().unwrap().windows.contains_key(&id));
-                assert!(render_inputs(&owner.scene).unwrap().overlays.retained_borders().contains(&id));
-            }
-        }
-        assert_eq!(owner.windows.frame(ignored.unwrap()), INITIAL);
+        let id = owner.windows.spawn(INITIAL);
+        let (mut window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        window.metadata = WindowMetadata {
+            title: Some("document".to_owned()),
+            process: "editor.exe".to_owned(),
+            process_path: None,
+            class: Some("EditorWindow".to_owned()),
+            aumid: Some("Example.Editor!Main".to_owned()),
+            app_name: Some("Editor".to_owned()),
+            style: 0,
+            ex_style: 0,
+            is_owned: false,
+        };
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(
+            owner.scene.logical().unwrap().windows.contains_key(&id),
+            "config ignore list should no longer reject windows"
+        );
     })
     .await;
 }
@@ -780,6 +1065,62 @@ async fn title_updates_preserve_absence_and_publish_empty_and_changed_values() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn title_change_during_geometry_suppression_reaches_changed_hook() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_state_changed = function(window) if window.title == 'renamed' then window:float() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit().await;
+        assert!(owner.compositor.records[&id].geometry_suppressed(owner.now));
+
+        owner
+            .notify(WindowNotification::TitleChanged {
+                window_id: id,
+                title: Some("renamed".to_owned()),
+            })
+            .await;
+
+        let window = &owner.scene.logical().unwrap().windows[&id];
+        assert_eq!(window.metadata.title(), Some("renamed"));
+        assert_eq!(window.display_mode, Some(dome_core::DisplayMode::Float));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn title_change_for_logically_minimized_window_reaches_changed_hook() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_state_changed = function(window) if window.title == 'renamed' then window:float() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit().await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        minimize_through_native_observation(&mut owner, id).await;
+
+        owner
+            .notify(WindowNotification::TitleChanged {
+                window_id: id,
+                title: Some("renamed".to_owned()),
+            })
+            .await;
+
+        let window = &owner.scene.logical().unwrap().windows[&id];
+        assert!(window.minimized);
+        assert_eq!(window.metadata.title(), Some("renamed"));
+        assert_eq!(window.display_mode, Some(dome_core::DisplayMode::Float));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn focus_observations_and_sink_requests_respect_submission_suppression() {
     controlled(async {
         let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
@@ -830,6 +1171,49 @@ async fn focus_observations_and_sink_requests_respect_submission_suppression() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn focus_expiry_forwards_a_tracked_unmanaged_window() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let managed = owner.admit().await;
+        let adopted = owner.windows.spawn(INITIAL);
+        let (mut window, rect, monitor) = owner.windows.read_window_facts(adopted).unwrap();
+        window.state.is_root = false;
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(owner.compositor.records.contains_key(&adopted));
+        assert!(
+            !owner
+                .scene
+                .logical()
+                .unwrap()
+                .windows
+                .contains_key(&adopted)
+        );
+        assert_eq!(
+            owner.scene.logical().unwrap().selected_window,
+            Some(managed)
+        );
+
+        owner.windows.activate(adopted).unwrap();
+        owner.compositor.focus_reports_suppressed_until =
+            Some(owner.now + Duration::from_millis(500));
+        owner.advance(Duration::from_millis(510));
+        let compositor = &mut owner.compositor;
+        let now = owner.now;
+        owner
+            .native_tasks
+            .run_until(async { compositor.clock(now) })
+            .await;
+        owner.receive_publication(|_| {}).await;
+
+        let logical = owner.scene.logical().unwrap();
+        assert_eq!(logical.selected_window, Some(adopted));
+        assert!(!logical.windows.contains_key(&adopted));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn rejected_sink_focus_does_not_suppress_the_next_observation() {
     controlled(async {
         let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
@@ -861,6 +1245,84 @@ async fn rejected_sink_focus_does_not_suppress_the_next_observation() {
             logical.windows[&first].urgent,
             "a rejected sink request must leave compositor suppression inactive so Core receives the observation"
         );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hook_unmanage_of_a_topmost_float_does_not_submit_not_topmost_cleanup() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:float() end, on_window_state_changed = function(window) if window.title == 'release' then window:unmanage() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.windows.spawn(INITIAL);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Float { .. })
+        ));
+        owner.windows.set_z_order(id, WindowOrder::Topmost).unwrap();
+        assert!(owner.windows.bands().0.contains(&id));
+        owner.windows.take_submissions();
+
+        owner
+            .notify(WindowNotification::TitleChanged {
+                window_id: id,
+                title: Some("release".to_owned()),
+            })
+            .await;
+
+        assert!(!owner.scene.logical().unwrap().windows.contains_key(&id));
+        assert!(owner.compositor.records.contains_key(&id));
+        assert!(owner.windows.bands().0.contains(&id));
+        assert!(
+            !owner
+                .windows
+                .take_submissions()
+                .iter()
+                .any(|(window, operation)| *window == Some(id) && *operation == "set_z_order"),
+            "hook unmanage must leave native topmost state unchanged"
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn managed_to_unmanaged_release_restores_a_parked_native_window() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.admit().await;
+        owner
+            .action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "away".to_owned(),
+                    monitor: None,
+                },
+            })
+            .await;
+        let parked = owner.windows.frame(id);
+        assert_eq!(parked.x(), OFFSCREEN_POS);
+
+        let mut unmanaged = owner.scene.logical().unwrap().clone();
+        unmanaged.windows.remove(&id);
+        owner.scene.replace_logical_state(unmanaged.clone());
+        owner.compositor.receive_update(
+            DomeUpdate {
+                state: unmanaged,
+                commands: Vec::new(),
+            },
+            owner.now,
+        );
+        owner.apply_presentations(|_| {});
+
+        assert!(!owner.scene.logical().unwrap().windows.contains_key(&id));
+        assert_eq!(owner.windows.frame(id), PixelRect::new(650, 380, 300, 240));
         owner.shutdown().await;
     })
     .await;
@@ -1001,7 +1463,7 @@ async fn unavailable_monitor_scale_preserves_native_geometry_and_recovers_presen
         assert_eq!(owner.windows.frame(id), PixelRect::new(10, 10, 1580, 980));
         assert!(!unavailable.reported_frames.contains_key(&id));
         assert_eq!(unavailable.taskbar.get(&id), Some(&false));
-        assert!(unavailable.overlays.retained_borders().contains(&id));
+        assert!(owner.scene.logical().unwrap().windows.contains_key(&id));
 
         owner
             .replace_monitors(vec![display_with_scale(1, "primary", AREA, Some(1.5))])
@@ -1191,7 +1653,7 @@ async fn unknown_monitor_float_observations_preserve_geometry_and_apply_constrai
             );
             assert_eq!(
                 owner.scene.logical().unwrap().windows[&id].display_mode,
-                dome_core::DisplayMode::Float
+                Some(dome_core::DisplayMode::Float)
             );
             owner
                 .action(Action::Toggle {
@@ -1442,7 +1904,7 @@ async fn expanded_system_area_reclassifies_and_restores_hidden_borderless_window
             .await;
         assert_eq!(
             owner.scene.logical().unwrap().windows[&id].display_mode,
-            dome_core::DisplayMode::Tiling
+            Some(dome_core::DisplayMode::Tiling)
         );
         assert!(!owner.windows.minimized(id));
         assert_eq!(owner.windows.frame(id), PixelRect::new(0, 100, 1800, 1000));
@@ -1701,7 +2163,7 @@ async fn focus_float_and_scrolling_actions_flow_through_publication_and_native_s
             render_inputs(&owner.scene).unwrap().reported_frames[&third].frame,
             external
         );
-        assert_eq!(owner.scene.logical().unwrap().windows[&third].display_mode, dome_core::DisplayMode::Float);
+        assert_eq!(owner.scene.logical().unwrap().windows[&third].display_mode, Some(dome_core::DisplayMode::Float));
         owner
             .action(Action::Toggle {
                 target: ToggleTarget::Float,
@@ -1709,7 +2171,7 @@ async fn focus_float_and_scrolling_actions_flow_through_publication_and_native_s
             .await;
         assert_eq!(
             owner.scene.logical().unwrap().windows[&third].display_mode,
-            dome_core::DisplayMode::Tiling
+            Some(dome_core::DisplayMode::Tiling)
         );
         assert_eq!(owner.windows.frame(third), tiling_frame(&owner, third));
         assert!(!owner.windows.bands().0.contains(&third));
@@ -2112,7 +2574,7 @@ async fn hidden_borderless_fullscreen_restores_on_another_monitor() {
 
         assert_eq!(
             owner.scene.logical().unwrap().windows[&id].display_mode,
-            dome_core::DisplayMode::Fullscreen
+            Some(dome_core::DisplayMode::Fullscreen)
         );
         assert!(!owner.windows.minimized(id));
         assert_eq!(owner.windows.frame(id), secondary);
@@ -2159,7 +2621,7 @@ async fn native_fullscreen_observations_preserve_external_frames() {
 
             assert_eq!(
                 owner.scene.logical().unwrap().windows[&id].display_mode,
-                dome_core::DisplayMode::Fullscreen
+                Some(dome_core::DisplayMode::Fullscreen)
             );
             assert_eq!(owner.windows.frame(id), frame);
             assert_eq!(
@@ -2305,11 +2767,504 @@ async fn shutdown_restores_managed_windows_and_skips_logically_minimized_windows
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn tracked_empty_completion_reaches_core_without_stranding_lifetime() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.windows.spawn(INITIAL);
+        owner
+            .compositor
+            .window_server
+            .registry()
+            .borrow_mut()
+            .register(id);
+        let tracked = owner.compositor.reconcile(
+            WindowNotification::Tracked {
+                window_id: id,
+                rect: INITIAL,
+            },
+            None,
+            owner.now,
+        );
+        assert!(matches!(
+            tracked.as_slice(),
+            [WindowChange::Tracked { window_id, .. }] if *window_id == id
+        ));
+
+        let (window, _, monitor) = owner.windows.read_window_facts(id).unwrap();
+        let completion = owner.compositor.reconcile(
+            WindowNotification::WindowObserved {
+                window,
+                elevated: false,
+                rect: PixelRect::new(10, 20, 0, 0),
+                monitor,
+                dragged_at: None,
+                read_started_at: owner.now,
+            },
+            Some(AREA),
+            owner.now,
+        );
+        assert!(completion.iter().any(|change| matches!(
+            change,
+            WindowChange::AttributesReady { window, .. } if window.id == id
+        )));
+        assert!(owner.compositor.records.contains_key(&id));
+        assert!(owner.compositor.records[&id].attributes_ready);
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn replacement_completion_runs_detection_before_fresh_publication() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "local runs = 0; return { border_size = 0, on_window_detected = function(window) runs = runs + 1; if runs == 1 then window:tile() elseif runs == 2 then window:float() else window:fullscreen() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit_observation_from_rect(INITIAL).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        let now = owner.now;
+        let compositor = &mut owner.compositor;
+        owner
+            .native_tasks
+            .run_until(async {
+                compositor.notification(WindowNotification::WindowRemoved(id), now);
+                compositor.notification(
+                    WindowNotification::Tracked {
+                        window_id: id,
+                        rect,
+                    },
+                    now,
+                );
+                compositor.notification(
+                    WindowNotification::WindowObserved {
+                        window,
+                        elevated: false,
+                        rect,
+                        monitor,
+                        dragged_at: None,
+                        read_started_at: now,
+                    },
+                    now,
+                );
+            })
+            .await;
+        owner.receive_publication(|_| {}).await;
+
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Float { .. })
+        ));
+        assert!(owner.compositor.records[&id].attributes_ready);
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn initial_covering_detection_reads_frozen_fullscreen_fact() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) if window.is_fullscreen then window:fullscreen() else window:tile() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.windows.spawn(AREA);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Fullscreen)
+        );
+        assert!(fullscreen_placement(owner.scene.logical().unwrap(), id).is_some());
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unmanaged_changed_hook_reads_covering_observation_without_fullscreen_entry() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:unmanage() end, on_window_state_changed = function(window) if window.title == 'covered' and window.is_fullscreen then window:float() end end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.windows.spawn(INITIAL);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(!owner.scene.logical().unwrap().windows.contains_key(&id));
+
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(
+            !owner.scene.logical().unwrap().windows.contains_key(&id),
+            "covering an unmanaged window must update its hook snapshot without entering fullscreen"
+        );
+        owner
+            .notify(WindowNotification::TitleChanged {
+                window_id: id,
+                title: Some("covered".to_owned()),
+            })
+            .await;
+
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Float { .. })
+        ));
+        assert!(owner.compositor.records.contains_key(&id));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suppressed_covering_sample_updates_baseline_and_later_transition_enters_fullscreen() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.windows.spawn(INITIAL);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        owner.windows.external_move(id, INITIAL);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Fullscreen)
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn noncovering_observation_exits_observed_fullscreen() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit().await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+
+        owner.windows.external_move(id, INITIAL);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(fullscreen_placement(owner.scene.logical().unwrap(), id).is_some());
+
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, INITIAL);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn covering_transition_enters_fullscreen_from_float() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:float() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit_observation_from_rect(INITIAL).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Float { .. })
+        ));
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Fullscreen)
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn minimized_covering_sample_does_not_enter_fullscreen() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit_observation_from_rect(INITIAL).await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.show_cmd(id, ShowCmd::Minimize).unwrap();
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(owner.scene.logical().unwrap().windows[&id].minimized);
+
+        owner.windows.show_cmd(id, ShowCmd::Restore).unwrap();
+        owner.windows.external_move(id, INITIAL);
+        owner.notify(observed_window(&owner, id, None)).await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Fullscreen),
+            "the minimized covering sample must not establish the baseline before a later visible transition"
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restored_covering_sample_does_not_enter_fullscreen() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.admit_observation_from_rect(AREA).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        minimize_through_native_observation(&mut owner, id).await;
+        owner.windows.show_cmd(id, ShowCmd::Restore).unwrap();
+        owner.windows.external_move(id, INITIAL);
+        owner.notify(observed_window(&owner, id, None)).await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Tiling),
+            "the non-covering restoration sample must not reset the covering baseline"
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn continued_coverage_does_not_promote_a_resistant_tile() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        let id = owner.windows.spawn(INITIAL);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hidden_covering_window_preserves_fullscreen_baseline_and_does_not_reenter() {
+    controlled(async {
+        let mut owner = CoreCompositor::with_configuration(
+            vec![display(1, "primary", AREA)],
+            "return { border_size = 0, on_window_detected = function(window) window:tile() end }",
+            "return {}",
+        )
+        .await;
+        owner
+            .action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "home".to_owned(),
+                    monitor: None,
+                },
+            })
+            .await;
+        let id = owner.windows.spawn(INITIAL);
+        let (window, rect, monitor) = owner.windows.read_window_facts(id).unwrap();
+        owner.admit_observation(window, rect, monitor).await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        owner
+            .action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "away".to_owned(),
+                    monitor: None,
+                },
+            })
+            .await;
+        assert!(matches!(
+            owner.compositor.records[&id].placement_target,
+            Some(PlacementTarget::Hidden { .. })
+        ));
+
+        // Model an application that resists parking by restoring and moving itself back over the
+        // work area while its workspace remains hidden. The Hidden target, rather than offscreen
+        // geometry or native minimization, must keep this sample out of fullscreen evidence.
+        owner.windows.show_cmd(id, ShowCmd::Restore).unwrap();
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert!(matches!(
+            displayed_entry(&owner.scene, id),
+            Some(WorkspaceEntry::Tiling { .. })
+        ));
+
+        owner
+            .action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "home".to_owned(),
+                    monitor: None,
+                },
+            })
+            .await;
+        assert!(matches!(
+            owner.compositor.records[&id].placement_target,
+            Some(PlacementTarget::Visible {
+                mode: DisplayMode::Tiling,
+                ..
+            })
+        ));
+        advance_core(&mut owner, Duration::from_millis(210)).await;
+        owner.windows.external_move(id, AREA);
+        owner
+            .notify(WindowNotification::ImmediateMovementObserved(
+                owner.windows.observe_movement(id, owner.now),
+            ))
+            .await;
+        assert_eq!(
+            owner.scene.logical().unwrap().windows[&id].display_mode,
+            Some(DisplayMode::Fullscreen),
+            "the hidden covering sample must not establish the baseline before the later visible transition"
+        );
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn shutdown_excludes_rejected_and_removed_windows_and_is_idempotent() {
     controlled(async {
         let mut owner = CoreCompositor::with_configuration(
             vec![display(1, "primary", AREA)],
-            "return { border_size = 0, ignore = {{ app = 'Rejected' }} }",
+            "return { border_size = 0, on_window_detected = function(window) if window.app_name == 'Rejected' then window.unmanage() end end }",
             "return {}",
         )
         .await;
@@ -2441,6 +3396,128 @@ async fn retirement_rejects_stale_title_movement_and_placement_for_the_retired_w
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn invalid_topmost_read_retires_through_the_compositor_once() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.admit().await;
+        owner.windows.take_submissions();
+        owner.windows.close(id).unwrap();
+
+        let compositor = &mut owner.compositor;
+        let now = owner.now;
+        owner
+            .native_tasks
+            .run_until(async { compositor.clock(now) })
+            .await;
+        owner.deliver_native_notifications().await;
+        owner.receive_publication(|_| {}).await;
+
+        assert_retired(&owner.scene, id);
+        assert!(!owner.compositor.window_server.contains_window(id));
+        let removals = owner
+            .windows
+            .take_submissions()
+            .into_iter()
+            .filter(|(window, operation)| *window == Some(id) && *operation == "remove_tab")
+            .count();
+        assert_eq!(removals, 1);
+
+        let compositor = &mut owner.compositor;
+        let now = owner.now;
+        owner
+            .native_tasks
+            .run_until(async { compositor.clock(now) })
+            .await;
+        owner.deliver_native_notifications().await;
+        owner.receive_publication(|_| {}).await;
+        assert!(owner.windows.take_submissions().is_empty());
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_placement_and_offscreen_writes_retire_through_the_compositor() {
+    controlled(async {
+        for operation in ["place", "offscreen"] {
+            let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+            let id = owner.admit().await;
+            owner.windows.close(id).unwrap();
+
+            match operation {
+                "place" => {
+                    owner
+                        .action(Action::Toggle {
+                            target: ToggleTarget::Float,
+                        })
+                        .await;
+                }
+                "offscreen" => {
+                    owner
+                        .action(Action::Focus {
+                            target: FocusTarget::Workspace {
+                                name: "away".to_owned(),
+                                monitor: None,
+                            },
+                        })
+                        .await;
+                }
+                _ => unreachable!(),
+            }
+            owner.deliver_native_notifications().await;
+            owner.receive_publication(|_| {}).await;
+
+            assert_retired(&owner.scene, id);
+            assert!(!owner.compositor.window_server.contains_window(id));
+            owner.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inconclusive_compositor_controls_keep_the_native_and_core_lifetime() {
+    controlled(async {
+        let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
+        let id = owner.admit().await;
+        owner.windows.set_readable(id, false);
+
+        let compositor = &mut owner.compositor;
+        let now = owner.now;
+        owner
+            .native_tasks
+            .run_until(async { compositor.clock(now) })
+            .await;
+        assert!(owner.compositor.window_server.contains_window(id));
+        assert!(owner.scene.logical().unwrap().windows.contains_key(&id));
+
+        owner
+            .action(Action::Toggle {
+                target: ToggleTarget::Float,
+            })
+            .await;
+        assert!(owner.compositor.window_server.contains_window(id));
+        assert!(owner.scene.logical().unwrap().windows.contains_key(&id));
+
+        owner
+            .action(Action::Focus {
+                target: FocusTarget::Workspace {
+                    name: "away".to_owned(),
+                    monitor: None,
+                },
+            })
+            .await;
+        assert!(owner.compositor.window_server.contains_window(id));
+        assert!(owner.scene.logical().unwrap().windows.contains_key(&id));
+        assert!(owner.compositor.records.contains_key(&id));
+
+        owner.windows.set_readable(id, true);
+        owner.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retirement_cleans_registry_core_presentation_and_taskbar() {
     controlled(async {
         let mut owner = CoreCompositor::new(vec![display(1, "primary", AREA)]).await;
@@ -2476,13 +3553,6 @@ async fn retired_native_handle_can_be_readmitted_with_replacement_metadata() {
         assert_eq!(
             owner.scene.logical().unwrap().windows[&id].metadata.title(),
             Some("replacement")
-        );
-        assert!(
-            render_inputs(&owner.scene)
-                .unwrap()
-                .overlays
-                .retained_borders()
-                .contains(&id)
         );
     })
     .await;

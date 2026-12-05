@@ -269,7 +269,7 @@ const META_LUA: &str = include_str!("../../../../../../resources/dome.meta.lua")
 fn actions_table_has_exactly_the_names_the_type_stub_lists() {
     let stub: BTreeSet<&str> = META_LUA
         .lines()
-        .skip_while(|line| *line != "---@class Actions")
+        .skip_while(|line| *line != "---@class dome.Actions")
         .skip(1)
         .take_while(|line| line.starts_with("---@field "))
         .filter_map(|line| line.split_whitespace().nth(1))

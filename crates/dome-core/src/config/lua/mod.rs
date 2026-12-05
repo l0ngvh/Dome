@@ -12,6 +12,7 @@ use crate::geometry::ReservedArea;
 mod actions;
 pub(crate) mod deserializer;
 mod globals;
+pub(crate) mod hooks;
 mod task;
 
 pub(super) use globals::new_vm;
@@ -56,6 +57,8 @@ pub(crate) struct LuaRuntime {
     layout_path: String,
     actions: Option<mlua::Table>,
     platform_operations: Option<PlatformOperations>,
+    on_window_detected: Option<mlua::Function>,
+    on_window_state_changed: Option<mlua::Function>,
 }
 
 impl LuaRuntime {
@@ -167,6 +170,18 @@ impl LuaRuntime {
             .expect("platform operations installed")
     }
 
+    pub(crate) fn lua_vm(&self) -> &mlua::Lua {
+        &self.lua
+    }
+
+    pub(crate) fn on_window_detected(&self) -> Option<&mlua::Function> {
+        self.on_window_detected.as_ref()
+    }
+
+    pub(crate) fn on_window_state_changed(&self) -> Option<&mlua::Function> {
+        self.on_window_state_changed.as_ref()
+    }
+
     fn from_loaded(
         lua: mlua::Lua,
         loaded: LoadedConfig,
@@ -182,6 +197,8 @@ impl LuaRuntime {
                 layout_path,
                 actions: None,
                 platform_operations: None,
+                on_window_detected: loaded.on_window_detected,
+                on_window_state_changed: loaded.on_window_state_changed,
             },
             loaded.config,
         )

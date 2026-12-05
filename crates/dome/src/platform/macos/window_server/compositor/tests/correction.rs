@@ -196,7 +196,7 @@ async fn exhaustion_preserves_published_tiling_mode_and_allocation() {
                 harness.step();
             }
             assert_eq!(harness.windows.frame(id), mismatch);
-            assert_eq!(harness.latest.windows[&id].display_mode, DisplayMode::Tiling);
+            assert_eq!(harness.latest.windows[&id].display_mode, Some(DisplayMode::Tiling));
             assert!(harness.latest.monitors.iter().any(|monitor| {
                 tiled_windows(&monitor.layout).iter().any(|(window, entry)| {
                     *window == id

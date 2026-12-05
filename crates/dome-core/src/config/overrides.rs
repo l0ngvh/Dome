@@ -45,7 +45,6 @@ pub(super) fn read_config(
                 master: read_group(cx, user, defaults, "master", read_master)?,
                 scrolling: read_group(cx, user, defaults, "scrolling", read_scrolling)?,
                 size_constraints: read_size_constraints(cx, user, defaults)?,
-                ignore: user_or_default(cx, user, defaults, "ignore")?,
             },
             appearance: Appearance {
                 theme: user_or_default(cx, user, defaults, "theme")?,
@@ -60,6 +59,8 @@ pub(super) fn read_config(
             start_at_login: user_or_default(cx, user, defaults, "start_at_login")?,
             env: user_or_default_with(cx, user, defaults, "env", read_env)?,
         },
+        on_window_detected: cx.field(user, "on_window_detected"),
+        on_window_state_changed: cx.field(user, "on_window_state_changed"),
     })
 }
 

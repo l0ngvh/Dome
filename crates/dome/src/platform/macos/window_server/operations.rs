@@ -4,7 +4,10 @@ use tokio::time::Instant;
 use dome_core::WindowHandle;
 use futures::future::join_all;
 
-use super::{AppObservation, NativeFullscreenObservation, NativeWindowServer, SystemObservation};
+use super::{
+    AppObservation, AttributeOutcome, NativeFullscreenObservation, NativeWindowServer,
+    SystemObservation,
+};
 
 impl NativeWindowServer {
     pub(super) async fn read_app_windows(
@@ -95,10 +98,14 @@ impl NativeWindowServer {
     }
 
     pub(super) async fn read_focus(
-        &self,
+        self: &std::rc::Rc<Self>,
         pid: i32,
         trace: dome_core::core_handle::FocusTrace,
     ) -> Option<(WindowHandle, bool)> {
+        let trace = dome_core::core_handle::FocusTrace {
+            process_id: Some(pid as u32),
+            ..trace
+        };
         let (_, focused) = read_current_focus(
             || async { self.native_services.active(pid).await.inspect_err(|error| {
                 tracing::warn!(process_id = pid, operation = "read_application_active", %error, "Native application activity read failed");
@@ -106,11 +113,28 @@ impl NativeWindowServer {
             |pid| self.read_accessibility_focus(pid, trace),
         )
         .await?;
+        let id = WindowHandle::new(focused.cg_id as isize);
+        let minimized = match focused.minimized {
+            AttributeOutcome::Value(true) => {
+                self.clear_retained_focus();
+                return None;
+            }
+            AttributeOutcome::Value(false) | AttributeOutcome::ReportedAbsent => false,
+            AttributeOutcome::MessagingFailure => {
+                self.retain_focus(id, focused.pid, trace);
+                return None;
+            }
+        };
+        if !self.records.borrow().contains_key(&id) {
+            let application: std::rc::Rc<dyn super::window_operations::WindowOperations> = {
+                let pool = self.applications.lock().expect("Accessibility pool lock");
+                std::rc::Rc::new(pool.application(focused.pid)?)
+            };
+            self.acquire_focused_window(&focused, application)?;
+        }
         let id = self.accept_focus(&focused)?;
-        self.records
-            .borrow()
-            .contains_key(&id)
-            .then_some((id, focused.minimized))
+        self.clear_retained_focus();
+        Some((id, minimized))
     }
 
     /// Reads the frontmost application's focused window without a known pid.
@@ -118,7 +142,7 @@ impl NativeWindowServer {
     pub(super) async fn read_focus_on_expiry(
         &self,
         trace: dome_core::core_handle::FocusTrace,
-    ) -> Option<(WindowHandle, bool)> {
+    ) -> Option<(WindowHandle, AttributeOutcome<bool>)> {
         let (_, focused) = read_current_focus(
             || async { self.native_services.frontmost().await.inspect_err(|error| {
                 tracing::warn!(operation = "read_frontmost_application", %error, "Native frontmost application read failed");

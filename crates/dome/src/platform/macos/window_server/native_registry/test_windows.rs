@@ -4,7 +4,9 @@ use dome_core::{FractionalLength, Logical, PixelRect, WindowHandle};
 
 use super::super::observations::NativeWindowObservation;
 use super::super::window_operations::WindowOperations;
-use super::super::{NativeWindowServer, SimulatedWindowServer, WindowMetadata, WindowObservation};
+use super::super::{
+    AttributeOutcome, NativeWindowServer, SimulatedWindowServer, WindowMetadata, WindowObservation,
+};
 
 /// Submits a discovery candidate through the registry's acquisition, as native
 /// discovery does after an Accessibility read.
@@ -32,16 +34,21 @@ pub(in crate::platform::macos) fn acquire_test_window(
                 title: Some(format!("Document {}", id.get())),
                 app_name: Some("Editor".into()),
                 bundle_id: Some("test.editor".into()),
+                role: Some(dome_core::AttributeValue::Value("AXWindow".into())),
+                subrole: Some(dome_core::AttributeValue::Value("AXStandardWindow".into())),
+                position_settable: Some(true),
+                size_settable: Some(true),
+                main_settable: Some(true),
             },
             valid: true,
-            minimized: Some(false),
+            minimized: AttributeOutcome::Value(false),
             native_fullscreen: Some(false),
-            role: Some("AXWindow".into()),
-            subrole: Some("AXStandardWindow".into()),
-            is_root: true,
-            position_settable: true,
-            size_settable: true,
-            main_settable: true,
+            role: AttributeOutcome::Value("AXWindow".into()),
+            subrole: AttributeOutcome::Value("AXStandardWindow".into()),
+            is_root: Some(true),
+            position_settable: Some(true),
+            size_settable: Some(true),
+            main_settable: Some(true),
             rect: Some(rectangle),
             corner_radius: None,
         },
@@ -61,16 +68,21 @@ pub(in crate::platform::macos::window_server) fn observed_window(
             title: Some(title.into()),
             app_name: Some("Editor".into()),
             bundle_id: None,
+            role: Some(dome_core::AttributeValue::Value("AXWindow".into())),
+            subrole: Some(dome_core::AttributeValue::Value("AXStandardWindow".into())),
+            position_settable: Some(true),
+            size_settable: Some(true),
+            main_settable: Some(true),
         },
         valid: true,
-        minimized: Some(false),
+        minimized: AttributeOutcome::Value(false),
         native_fullscreen: Some(false),
-        role: Some("AXWindow".into()),
-        subrole: Some("AXStandardWindow".into()),
-        is_root: true,
-        position_settable: true,
-        size_settable: true,
-        main_settable: true,
+        role: AttributeOutcome::Value("AXWindow".into()),
+        subrole: AttributeOutcome::Value("AXStandardWindow".into()),
+        is_root: Some(true),
+        position_settable: Some(true),
+        size_settable: Some(true),
+        main_settable: Some(true),
         rect: Some(PixelRect::new(10, 20, 300, 200)),
         corner_radius: Some(FractionalLength::new(12.0)),
     }

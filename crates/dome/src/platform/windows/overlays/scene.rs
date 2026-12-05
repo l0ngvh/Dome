@@ -255,16 +255,22 @@ mod tests {
         core.step(now);
         handle.insert_window(
             id,
-            Box::new(crate::platform::windows::window_server::WindowMetadata {
-                title: Some("tile".to_owned()),
-                process: "test.exe".to_owned(),
-                process_path: None,
-                class: None,
-                aumid: None,
-                app_name: None,
-            }),
+            dome_core::WindowSnapshot {
+                metadata: Box::new(crate::platform::windows::window_server::WindowMetadata {
+                    title: Some("tile".to_owned()),
+                    process: "test.exe".to_owned(),
+                    process_path: None,
+                    class: None,
+                    aumid: None,
+                    app_name: None,
+                    style: 0,
+                    ex_style: 0,
+                    is_owned: false,
+                }),
+                is_fullscreen: false,
+                limits: dome_core::SnapshotSizeLimits::default(),
+            },
             frame,
-            false,
         );
         let original = core.step(now).state;
         assert!(original.windows.contains_key(&id));
@@ -361,16 +367,22 @@ mod tests {
         for &id in windows {
             handle.insert_window(
                 id,
-                Box::new(crate::platform::windows::window_server::WindowMetadata {
-                    title: Some("editor".to_owned()),
-                    process: "editor.exe".to_owned(),
-                    process_path: None,
-                    class: None,
-                    aumid: None,
-                    app_name: None,
-                }),
+                dome_core::WindowSnapshot {
+                    metadata: Box::new(crate::platform::windows::window_server::WindowMetadata {
+                        title: Some("editor".to_owned()),
+                        process: "editor.exe".to_owned(),
+                        process_path: None,
+                        class: None,
+                        aumid: None,
+                        app_name: None,
+                        style: 0,
+                        ex_style: 0,
+                        is_owned: false,
+                    }),
+                    is_fullscreen: false,
+                    limits: dome_core::SnapshotSizeLimits::default(),
+                },
                 PixelRect::<Physical>::new(100, 100, 400, 300),
-                false,
             );
         }
         if tabbed {

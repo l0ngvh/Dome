@@ -3,8 +3,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::Keystroke;
 use crate::dome::Operation;
 use crate::{
-    Child, ContainerId, LimitObservation, MonitorHandle, Physical, PixelRect, ReportedMonitor,
-    UnitKind, WindowHandle, WindowMetadata,
+    Child, ContainerId, InitialWindowObservation, LimitObservation, MonitorHandle, Physical,
+    PixelRect, ReportedMonitor, UnitKind, WindowAttributes, WindowHandle, WindowSnapshot,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,21 +50,43 @@ impl<U: UnitKind> CoreHandle<U> {
         self.send(Operation::Reload);
     }
 
-    /// The `borderless` flag is applied only after admission. Existing
-    /// handles are ignored.
+    pub fn track_window(&self, window: WindowHandle, initial: InitialWindowObservation<U>) {
+        self.send(Operation::TrackWindow { window, initial });
+    }
+
+    pub fn complete_window_attributes(&self, window: WindowHandle, attributes: WindowAttributes) {
+        self.send(Operation::CompleteWindowAttributes { window, attributes });
+    }
+
+    /// Existing handles are ignored.
     pub fn insert_window(
         &self,
         window: WindowHandle,
-        metadata: Box<dyn WindowMetadata>,
+        snapshot: WindowSnapshot<U>,
         rectangle: PixelRect<U>,
-        borderless: bool,
     ) {
         self.send(Operation::InsertWindow {
             window,
-            metadata,
+            snapshot,
             rectangle,
-            borderless,
         });
+    }
+
+    pub fn set_window_role(
+        &self,
+        window: WindowHandle,
+        role: crate::AttributeValue<String>,
+        subrole: crate::AttributeValue<String>,
+    ) {
+        self.send(Operation::SetWindowRole {
+            window,
+            role,
+            subrole,
+        });
+    }
+
+    pub fn set_window_fullscreen_observation(&self, window: WindowHandle, value: bool) {
+        self.send(Operation::SetWindowFullscreenObservation { window, value });
     }
 
     pub fn window_destroyed(&self, window: WindowHandle) {

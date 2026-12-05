@@ -127,6 +127,7 @@ pub(in crate::config) fn new_vm() -> mlua::Result<mlua::Lua> {
         globals.set(name, interned_keystroke(&lua, Modifiers::empty(), key)?)?;
     }
 
+    super::hooks::register_constants(&lua)?;
     lua.sandbox(true)?;
     Ok(lua)
 }

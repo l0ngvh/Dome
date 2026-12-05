@@ -3,7 +3,7 @@ use crate::core::{
     Hub, WindowId,
     hub::HubAccess,
     matcher::{WindowMatcher, WindowMode},
-    node::WorkspaceId,
+    node::{LayoutMembership, WorkspaceId},
     slot::SlotId,
 };
 
@@ -54,7 +54,7 @@ impl FullscreenWindows {
     pub(super) fn export<U: UnitKind>(&self, hub: &HubAccess<U>) -> Vec<WindowMatcher> {
         self.windows
             .iter()
-            .map(|&id| hub.windows.get(id).metadata.to_window_matcher())
+            .map(|&id| hub.windows.get(id).require_metadata().to_window_matcher())
             .collect()
     }
 
@@ -79,26 +79,31 @@ impl<U: crate::UnitKind> Hub<U> {
             tracing::debug!(window_handle = %handle, operation = "set_fullscreen", reason = "unknown_window", "Core observation ignored");
             return;
         };
-        if self.is_minimized(window_id) {
-            tracing::debug!(window_handle = %handle, %window_id, operation = "set_fullscreen", reason = "minimized", "Core observation ignored");
+        let LayoutMembership::Attached { workspace } =
+            self.access.windows.get(window_id).membership
+        else {
+            tracing::debug!(window_handle = %handle, %window_id, operation = "set_fullscreen", reason = "not_attached", "Core observation ignored");
+            return;
+        };
+        let prior_mode = self.window_display_mode(window_id, workspace);
+        if !matches!(
+            prior_mode,
+            crate::publication::DisplayMode::Tiling | crate::publication::DisplayMode::Float
+        ) {
+            tracing::debug!(window_handle = %handle, %window_id, workspace = %workspace, ?prior_mode, operation = "set_fullscreen", reason = "ineligible_mode", "Core fullscreen entry ignored");
             return;
         }
-        let ws = self
-            .access
-            .windows
-            .get(window_id)
-            .workspace()
-            .expect("non-minimized window has a workspace");
-        let prior_mode = self.window_display_mode(window_id, ws);
-        self.strategies
-            .for_workspace_mut(ws)
-            .set_fullscreen(&mut self.access, window_id, now);
-        self.reveal_selection(ws);
-        let mode = self.window_display_mode(window_id, ws);
+        self.strategies.for_workspace_mut(workspace).set_fullscreen(
+            &mut self.access,
+            window_id,
+            now,
+        );
+        self.reveal_selection(workspace);
+        let mode = self.window_display_mode(window_id, workspace);
         if mode != prior_mode {
-            tracing::info!(window_handle = %self.window_handle(window_id), %window_id, workspace = %ws, ?prior_mode, ?mode, operation = "set_fullscreen", "Core fullscreen entered");
+            tracing::info!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace, ?prior_mode, ?mode, operation = "set_fullscreen", "Core fullscreen entered");
         } else {
-            tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %ws, ?mode, operation = "set_fullscreen", reason = "mode_unchanged", "Core fullscreen request left mode unchanged");
+            tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace, ?mode, operation = "set_fullscreen", reason = "mode_unchanged", "Core fullscreen request left mode unchanged");
         }
     }
 
@@ -112,31 +117,30 @@ impl<U: crate::UnitKind> Hub<U> {
             tracing::debug!(window_handle = %handle, operation = "unset_fullscreen", reason = "unknown_window", "Core observation ignored");
             return;
         };
-        if self.is_minimized(window_id) {
-            tracing::debug!(window_handle = %handle, %window_id, operation = "unset_fullscreen", reason = "minimized", "Core observation ignored");
+        let LayoutMembership::Attached { workspace } =
+            self.access.windows.get(window_id).membership
+        else {
+            tracing::debug!(window_handle = %handle, %window_id, operation = "unset_fullscreen", reason = "not_attached", "Core observation ignored");
+            return;
+        };
+        let prior_mode = self.window_display_mode(window_id, workspace);
+        if prior_mode != crate::publication::DisplayMode::Fullscreen {
+            tracing::debug!(window_handle = %handle, %window_id, workspace = %workspace, ?prior_mode, operation = "unset_fullscreen", reason = "ineligible_mode", "Core fullscreen exit ignored");
             return;
         }
-        let ws = self
-            .access
-            .windows
-            .get(window_id)
-            .workspace()
-            .expect("non-minimized window has a workspace");
-        let prior_mode = self.window_display_mode(window_id, ws);
-        let target = self.strategies.for_workspace_mut(ws).unset_fullscreen(
-            &mut self.access,
-            window_id,
-            now,
-        );
+        let target = self
+            .strategies
+            .for_workspace_mut(workspace)
+            .unset_fullscreen(&mut self.access, window_id, now);
         if let Some(target) = target {
-            self.promote_mode_transition_target(ws, target, now);
+            self.promote_mode_transition_target(workspace, target, now);
         }
-        self.reveal_selection(ws);
-        let mode = self.window_display_mode(window_id, ws);
+        self.reveal_selection(workspace);
+        let mode = self.window_display_mode(window_id, workspace);
         if mode != prior_mode {
-            tracing::info!(window_handle = %self.window_handle(window_id), %window_id, workspace = %ws, ?prior_mode, ?mode, operation = "unset_fullscreen", "Core fullscreen exited");
+            tracing::info!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace, ?prior_mode, ?mode, operation = "unset_fullscreen", "Core fullscreen exited");
         } else {
-            tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %ws, ?mode, operation = "unset_fullscreen", reason = "mode_unchanged", "Core fullscreen request left mode unchanged");
+            tracing::debug!(window_handle = %self.window_handle(window_id), %window_id, workspace = %workspace, ?mode, operation = "unset_fullscreen", reason = "mode_unchanged", "Core fullscreen request left mode unchanged");
         }
     }
 }

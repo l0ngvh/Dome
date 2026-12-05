@@ -252,7 +252,7 @@ fn close_minimized_window_drops_it_from_minimized_list_for_good() {
 }
 
 #[test]
-fn restoration_keeps_prior_constraint_and_discards_minimized_constraint_report() {
+fn restoration_applies_constraint_report_received_while_minimized() {
     let mut dome = TestDome::new("return { layout = 'master' }");
     let w0 = dome.open_focused(window("w0"));
     let w1 = dome.open_focused(window("w1"));
@@ -278,13 +278,13 @@ fn restoration_keeps_prior_constraint_and_discards_minimized_constraint_report()
     workspaces: 0 on primary (focused)
     primary 0,0 100x20 border 1
       w0 1,1 48x18 highlighted
-      w1 65,1 20x18
+      w1 65,5 20x10
                                                                                                         
-     ************************************************                +------------------+               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
+     ************************************************                                                   
+     *                                              *                                                   
+     *                                              *                                                   
+     *                                              *                                                   
+     *                                              *                +------------------+               
      *                                              *                |                  |               
      *                                              *                |                  |               
      *                                              *                |                  |               
@@ -293,16 +293,16 @@ fn restoration_keeps_prior_constraint_and_discards_minimized_constraint_report()
      *                                              *                |                  |               
      *                                              *                |                  |               
      *                                              *                |                  |               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
-     *                                              *                |                  |               
-     ************************************************                +------------------+
+     *                                              *                +------------------+               
+     *                                              *                                                   
+     *                                              *                                                   
+     *                                              *                                                   
+     ************************************************
     ");
 }
 
 #[test]
-fn minimize_lists_windows_and_discards_minimized_title_report() {
+fn minimize_lists_windows_with_latest_title_report() {
     let mut dome = TestDome::new("return {}");
     let w0 = dome.open_focused(window("w0"));
     let w1 = dome.open_focused(window("w1"));
@@ -315,7 +315,7 @@ fn minimize_lists_windows_and_discards_minimized_title_report() {
     assert_snapshot!(dome.snapshot(), @r#"
     focused w1 on primary
     workspaces: 0 on primary (focused)
-    minimized: w0 "w0", w2 "w2"
+    minimized: w0 "w0", w2 "renamed"
     primary 0,0 100x20 border 1
       w1 1,1 98x18 highlighted
                                                                                                         
@@ -364,7 +364,7 @@ fn restoration_preserves_mode_workspace_and_coverage_in_every_mode() {
                 assert!(minimized.state.windows[&restored].minimized);
                 assert_eq!(
                     minimized.state.windows[&restored].display_mode,
-                    restored_mode
+                    Some(restored_mode)
                 );
                 assert_eq!(minimized.state.selected_window, None);
                 dome.advance_time(std::time::Duration::from_millis(500));
@@ -385,7 +385,10 @@ fn restoration_preserves_mode_workspace_and_coverage_in_every_mode() {
                     .unwrap();
                 assert!(!after.state.windows[&restored].minimized);
                 assert_eq!(after.state.windows[&restored].workspace, Some(workspace.id));
-                assert_eq!(after.state.windows[&restored].display_mode, restored_mode);
+                assert_eq!(
+                    after.state.windows[&restored].display_mode,
+                    Some(restored_mode)
+                );
                 let coverage = if restored_mode == DisplayMode::Fullscreen {
                     Some(restored)
                 } else {
@@ -396,7 +399,10 @@ fn restoration_preserves_mode_workspace_and_coverage_in_every_mode() {
                     coverage
                 );
                 if let (Some(selected), Some(selected_mode)) = (selected, selected_mode) {
-                    assert_eq!(after.state.windows[&selected].display_mode, selected_mode);
+                    assert_eq!(
+                        after.state.windows[&selected].display_mode,
+                        Some(selected_mode)
+                    );
                 }
                 dome.run_action(Action::Close);
                 let closed = dome.publish(dome.now());
@@ -453,7 +459,7 @@ fn restoration_keeps_tiling_navigation_origin_under_float_and_fullscreen_coverag
             );
             assert_eq!(
                 navigated.state.windows[&restored].display_mode,
-                restored_mode
+                Some(restored_mode)
             );
             if restored_mode == DisplayMode::Fullscreen {
                 assert_eq!(
@@ -496,7 +502,7 @@ fn restoration_publishes_registry_modes_on_current_workspace() {
             dome.unminimize(handle);
             let restored = dome.publish(dome.now());
             assert_eq!(restored.state.windows[&handle].workspace, Some(destination));
-            assert_eq!(restored.state.windows[&handle].display_mode, mode);
+            assert_eq!(restored.state.windows[&handle].display_mode, Some(mode));
         }
         let covered = dome.publish(dome.now());
         for (handle, mode) in [
@@ -505,7 +511,7 @@ fn restoration_publishes_registry_modes_on_current_workspace() {
             (floating, DisplayMode::Float),
             (fullscreen, DisplayMode::Fullscreen),
         ] {
-            assert_eq!(covered.state.windows[&handle].display_mode, mode);
+            assert_eq!(covered.state.windows[&handle].display_mode, Some(mode));
         }
         dome.run_action(Action::Focus {
             target: FocusTarget::Workspace {
@@ -534,7 +540,7 @@ fn restoration_publishes_registry_modes_on_current_workspace() {
             (fullscreen, DisplayMode::Fullscreen),
         ] {
             assert_eq!(hidden.state.windows[&handle].workspace, Some(destination));
-            assert_eq!(hidden.state.windows[&handle].display_mode, mode);
+            assert_eq!(hidden.state.windows[&handle].display_mode, Some(mode));
         }
         dome.advance_time(std::time::Duration::from_millis(500));
         dome.observe_focus(floating);

@@ -179,11 +179,18 @@ pub(super) fn remove_observer_notification(
     Ok(())
 }
 
-pub(super) fn is_attribute_settable(element: &AXUIElement, attribute: &CFString) -> bool {
+pub(super) fn is_attribute_settable(
+    element: &AXUIElement,
+    attribute: &CFString,
+) -> Result<bool, AXError> {
     let mut settable: u8 = 0;
     let settable_ptr = NonNull::new(&mut settable as *mut u8).unwrap();
     let res = unsafe { element.is_attribute_settable(attribute, settable_ptr) };
-    res == RawAXError::Success && settable != 0
+    if res == RawAXError::Success {
+        Ok(settable != 0)
+    } else {
+        Err(res.into())
+    }
 }
 
 pub(super) fn add_observer_notification(

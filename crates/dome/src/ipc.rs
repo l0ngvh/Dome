@@ -564,10 +564,10 @@ pub(crate) mod tests {
             dome_core::ManagedWindow {
                 metadata: Box::new(IpcTestMetadata {
                     title: Some("Visible".into()),
-                    app_name: Some("App1".into()),
+                    application: Some("App1".into()),
                 }),
                 workspace: Some(state.workspaces[0].id),
-                display_mode: dome_core::DisplayMode::Tiling,
+                display_mode: Some(dome_core::DisplayMode::Tiling),
                 minimized: false,
                 urgent: false,
             },
@@ -577,10 +577,10 @@ pub(crate) mod tests {
             dome_core::ManagedWindow {
                 metadata: Box::new(IpcTestMetadata {
                     title: Some("Minimized".into()),
-                    app_name: Some("App2".into()),
+                    application: Some("App2".into()),
                 }),
                 workspace: Some(state.workspaces[0].id),
-                display_mode: dome_core::DisplayMode::Tiling,
+                display_mode: Some(dome_core::DisplayMode::Tiling),
                 minimized: true,
                 urgent: false,
             },
@@ -597,7 +597,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone)]
     struct IpcTestMetadata {
         title: Option<String>,
-        app_name: Option<String>,
+        application: Option<String>,
     }
 
     impl std::fmt::Display for IpcTestMetadata {
@@ -608,7 +608,7 @@ pub(crate) mod tests {
 
     impl dome_core::WindowMetadata for IpcTestMetadata {
         fn app_name(&self) -> Option<String> {
-            self.app_name.clone()
+            self.application.clone()
         }
         fn title(&self) -> Option<&str> {
             self.title.as_deref()
@@ -624,6 +624,13 @@ pub(crate) mod tests {
         }
         fn to_window_matcher(&self) -> dome_core::WindowMatcher {
             dome_core::WindowMatcher::default()
+        }
+        fn hook_fields(&self) -> dome_core::WindowHookFields {
+            dome_core::WindowHookFields {
+                title: self.title.clone(),
+                application: self.application.clone(),
+                platform: None,
+            }
         }
     }
 }

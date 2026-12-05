@@ -81,7 +81,8 @@ pub(super) enum WindowEvent {
 pub(in crate::platform::macos) enum WindowNotification {
     ImmediateMovementObserved(MovementObservation),
     AppWindows(AppObservation),
-    Acquired(super::WindowObservation),
+    Tracked(super::TrackObservation),
+    AttributesReady(super::WindowObservation),
     AllWindows(SystemObservation),
     PostMovementGeometryObserved {
         app: AppObservation,
@@ -386,6 +387,7 @@ impl NativeWindowServer {
                 .contains_key(&pid)
                 .then_some(WindowEvent::AppWindowsChanged { pid }),
             NativeEvent::AppHidden { pid } => {
+                self.clear_retained_focus_for_process(pid);
                 let previous = state.apps.insert(pid, false);
                 if previous != Some(false) {
                     tracing::info!(
@@ -461,7 +463,7 @@ impl NativeWindowServer {
 }
 
 async fn read_update(
-    server: &NativeWindowServer,
+    server: &std::rc::Rc<NativeWindowServer>,
     request: WindowEvent,
     ids: &[WindowHandle],
     now: Instant,
@@ -475,7 +477,7 @@ async fn read_update(
                         id: window.id,
                         pid: window.pid,
                         rect: window.rect,
-                        minimized: window.minimized,
+                        minimized: window.minimized.as_value().copied(),
                         native_fullscreen: window.native_fullscreen,
                         corner_radius: window.corner_radius,
                         read_started_at: app.read_started_at,
@@ -552,8 +554,19 @@ mod tests {
         let windows = SimulatedWindowServer::new(&[(id, rectangle)]);
         windows.set_title(id, Some("Retained application".into()));
         acquire_test_window(&server, &windows, id, rectangle);
+        let trace = dome_core::core_handle::FocusTrace::new("hidden_focus", Some((-41_i32) as u32));
+        server.retain_focus(id, -41, trace);
         let now = Instant::now();
-        server.process_event(NativeEvent::AppHidden { pid: -41 }, now);
+        assert!(matches!(
+            server.process_event(NativeEvent::AppHidden { pid: -41 }, now),
+            Some(WindowEvent::AppRemoved { pid: -41 })
+        ));
+        assert!(
+            server
+                .process_event(NativeEvent::AppHidden { pid: -41 }, now)
+                .is_none()
+        );
+        assert!(server.retained_focus.borrow().is_none());
         assert!(
             server
                 .accept_app_at(
@@ -569,10 +582,22 @@ mod tests {
                 .is_none()
         );
         assert!(server.read_title(id).await.is_none());
-        server.process_event(NativeEvent::AppShown { pid: -41 }, now);
+        assert!(matches!(
+            server.process_event(NativeEvent::AppShown { pid: -41 }, now),
+            Some(WindowEvent::AppWindowsChanged { pid: -41 })
+        ));
         assert_eq!(
             server.read_title(id).await,
             Some(Some("Retained application".into()))
+        );
+        assert!(matches!(
+            server.process_event(NativeEvent::AppTerminated { pid: -41 }, now),
+            Some(WindowEvent::AppRemoved { pid: -41 })
+        ));
+        assert!(
+            server
+                .process_event(NativeEvent::AppTerminated { pid: -41 }, now)
+                .is_none()
         );
     }
 }

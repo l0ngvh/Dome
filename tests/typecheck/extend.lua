@@ -29,15 +29,14 @@ end
 
 -- A typed local keeps a mixed-shape matcher list from being inferred against
 -- its first element.
----@type WindowMatcher[]
-local ignore = {
+---@type dome.WindowMatcher[]
+local matchers = {
   { app = "System Preferences" },
   { class = "Shell_TrayWnd" },
 }
-config.ignore = ignore
 
 -- keymaps is optional on Config, so annotate the local before indexing.
----@type Keymaps
+---@type dome.Keymaps
 local keymaps = config.keymaps
 keymaps.main[Meta + Return] = function(actions) actions.execute(terminal) end
 keymaps.main[Alt + "return"] = function(actions) actions.execute(terminal) end
@@ -56,25 +55,25 @@ keymaps.main[Meta + Shift + Enter] = function(actions)
   actions.move_to_workspace("2")
   actions.mode("resize")
 end
----@param actions Actions
----@return Task<CommandOutput>
+---@param actions dome.Actions
+---@return dome.Task<dome.CommandOutput>
 local function echo_ready(actions)
   return actions.execute("echo ready")
 end
 
----@param task Task<CommandOutput>
+---@param task dome.Task<dome.CommandOutput>
 local function await_output(task)
   return task:await()
 end
 
----@param task Task<string>
+---@param task dome.Task<string>
 local function await_text(task)
   return task:await()
 end
 
----@type fun(task: Task<CommandOutput>): CommandOutput
+---@type fun(task: dome.Task<dome.CommandOutput>): dome.CommandOutput
 local checked_await_output = await_output
----@type fun(task: Task<string>): string
+---@type fun(task: dome.Task<string>): string
 local checked_await_text = await_text
 
 keymaps.main[Meta + "o"] = function(actions)

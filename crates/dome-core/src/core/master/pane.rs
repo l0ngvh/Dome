@@ -227,16 +227,43 @@ impl<U: crate::UnitKind> MasterStrategy<U> {
 #[serde(rename_all = "lowercase")]
 pub(in crate::core) enum PaneDisplay {
     #[default]
-    Tiled,
+    Tiling,
     Tabbed,
 }
 
 crate::config::lua::deserializer::string_enum!(
     PaneDisplay,
-    "\"tiled\" or \"tabbed\"",
-    "tiled" => PaneDisplay::Tiled,
+    "\"tiling\" or \"tabbed\"",
+    "tiling" => PaneDisplay::Tiling,
     "tabbed" => PaneDisplay::Tabbed,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::PaneDisplay;
+    use crate::config::lua::deserializer::{FromLuaValue, LoadContext};
+
+    #[test]
+    fn display_accepts_tiling_and_tabbed_but_rejects_tiled() {
+        let lua = mlua::Lua::new();
+        let mut context = LoadContext::default();
+        for (value, expected) in [
+            ("tiling", PaneDisplay::Tiling),
+            ("tabbed", PaneDisplay::Tabbed),
+        ] {
+            let value = mlua::Value::String(lua.create_string(value).unwrap());
+            assert_eq!(
+                PaneDisplay::from_lua_value(&value, &mut context).unwrap(),
+                expected
+            );
+        }
+        let tiled = mlua::Value::String(lua.create_string("tiled").unwrap());
+        assert!(
+            PaneDisplay::from_lua_value(&tiled, &mut context).is_err(),
+            "the removed 'tiled' spelling must be rejected rather than converted"
+        );
+    }
+}
 
 /// One side of the master-stack split. Its window container never nests other containers.
 #[derive(Debug)]
